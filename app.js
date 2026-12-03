@@ -341,6 +341,7 @@ function buildSpeedProfile(pts, grip = 1) {
     }
   }
   state.speedProfile = v;
+  state.refLap = estimateRefLap();
 }
 function profileSpeed(u) {
   const v = state.speedProfile, n = v.length;
@@ -3413,7 +3414,7 @@ function setupRaceGrid() {
         isPlayer: true,
         code: 'YOU',
         color: state.playerTeam.color,
-        compound: 'S',
+        compound: state.theme === 'storm' ? 'I' : 'S',
         wx: g.wx,
         wz: g.wz,
         heading: g.heading,
@@ -3423,6 +3424,8 @@ function setupRaceGrid() {
         gear: 1,
         drs: false,
         ers: 100,
+        tyre: 100,
+        lat: 0,
         slipstream: false,
         u: g.u,
         lastU: g.u,
@@ -3441,7 +3444,10 @@ function setupRaceGrid() {
         isPlayer: false,
         code: d.name_acronym,
         color: '#' + (d.team_colour || '888888'),
-        compound: slot % 3 === 0 ? 'S' : slot % 3 === 1 ? 'M' : 'H',
+        compound: state.theme === 'storm' ? 'I' : slot % 3 === 0 ? 'S' : slot % 3 === 1 ? 'M' : 'H',
+        persona: PERSONAS[d.name_acronym] || DEFAULT_PERSONA,
+        tyre: 100,
+        mistakeT: 0,
         wx: g.wx,
         wz: g.wz,
         heading: g.heading,
@@ -3468,6 +3474,9 @@ function setupRaceGrid() {
   state.bestLap = null;
   state.topSpeed = 0;
   $('hudBest').textContent = '--:--.---';
+  state.gridPos = state.player.pos;
+  resetRaceEngineer();
+  setStrategy('balanced', true);
   syncAllMeshes(0.016);
 }
 
@@ -3518,6 +3527,413 @@ function showBanner(text, ms = 1400) {
 }
 
 /* ===================== 7. GAME PHYSICS (PLAYER + 21 AI RIVALS) ===================== */
+/* ===================== 6B. M4: RIVAL PERSONALITIES, RACE ENGINEER, TYRES & STRATEGY ===================== */
+// Driving traits per driver. corner/straight scale AI speed, defend/attack drive lane choice vs the player,
+// wear scales tyre degradation, early = extra pace on lap 1 fading out, mistake = chance per lap of running wide.
+const PERSONAS = {
+  VER: { tag: 'THE RELENTLESS', corner: 1.015, straight: 1.0, defend: 0.9, attack: 0.9, wear: 1.0, early: 0, mistake: 0.03 },
+  NOR: { tag: 'LATE BRAKER', corner: 1.012, straight: 1.0, defend: 0.5, attack: 0.75, wear: 1.05, early: 0.004, mistake: 0.08 },
+  PIA: { tag: 'ICE COOL', corner: 1.008, straight: 1.0, defend: 0.6, attack: 0.6, wear: 0.9, early: 0, mistake: 0.02 },
+  LEC: { tag: 'QUALI KING', corner: 1.01, straight: 1.0, defend: 0.55, attack: 0.7, wear: 1.2, early: 0.012, mistake: 0.07 },
+  HAM: { tag: 'TYRE WHISPERER', corner: 1.005, straight: 1.0, defend: 0.6, attack: 0.7, wear: 0.7, early: -0.004, mistake: 0.03 },
+  RUS: { tag: 'MR SATURDAY', corner: 1.006, straight: 1.0, defend: 0.5, attack: 0.6, wear: 1.1, early: 0.01, mistake: 0.05 },
+  ALO: { tag: 'THE FOX', corner: 1.0, straight: 1.004, defend: 1.0, attack: 0.85, wear: 0.85, early: 0, mistake: 0.02 },
+  ANT: { tag: 'ROOKIE ROCKET', corner: 1.012, straight: 1.0, defend: 0.4, attack: 0.9, wear: 1.15, early: 0.006, mistake: 0.18 },
+  SAI: { tag: 'SMOOTH OPERATOR', corner: 1.0, straight: 1.0, defend: 0.7, attack: 0.55, wear: 0.8, early: 0, mistake: 0.03 },
+  HAD: { tag: 'HOT HEAD', corner: 1.008, straight: 1.0, defend: 0.6, attack: 0.95, wear: 1.15, early: 0.004, mistake: 0.14 },
+  GAS: { tag: 'STREET FIGHTER', corner: 1.0, straight: 1.0, defend: 0.75, attack: 0.7, wear: 1.0, early: 0, mistake: 0.06 },
+  ALB: { tag: 'MR CONSISTENT', corner: 1.0, straight: 1.003, defend: 0.7, attack: 0.5, wear: 0.85, early: 0, mistake: 0.03 },
+  BEA: { tag: 'NO FEAR', corner: 1.006, straight: 1.0, defend: 0.5, attack: 0.9, wear: 1.1, early: 0, mistake: 0.13 },
+  HUL: { tag: 'THE HULK', corner: 1.0, straight: 1.0, defend: 0.8, attack: 0.55, wear: 0.95, early: 0, mistake: 0.04 },
+  PER: { tag: 'TYRE SAVER', corner: 0.996, straight: 1.0, defend: 0.85, attack: 0.5, wear: 0.75, early: 0, mistake: 0.05 },
+  BOT: { tag: 'STEADY EDDIE', corner: 1.0, straight: 1.002, defend: 0.55, attack: 0.5, wear: 0.9, early: 0, mistake: 0.03 },
+  STR: { tag: 'WILDCARD', corner: 0.996, straight: 1.0, defend: 0.5, attack: 0.6, wear: 1.05, early: 0, mistake: 0.12 },
+  LAW: { tag: 'BLOCKER', corner: 1.0, straight: 1.0, defend: 1.0, attack: 0.8, wear: 1.0, early: 0, mistake: 0.08 },
+  COL: { tag: 'SLIPSTREAM HUNTER', corner: 0.998, straight: 1.006, defend: 0.5, attack: 0.85, wear: 1.0, early: 0, mistake: 0.1 },
+  BOR: { tag: 'CALM ROOKIE', corner: 1.0, straight: 1.0, defend: 0.55, attack: 0.55, wear: 0.9, early: 0, mistake: 0.06 },
+  LIN: { tag: 'ROOKIE', corner: 1.002, straight: 1.0, defend: 0.45, attack: 0.75, wear: 1.05, early: 0, mistake: 0.15 },
+  CAM: { tag: 'ROOKIE', corner: 1.0, straight: 1.0, defend: 0.45, attack: 0.7, wear: 1.05, early: 0, mistake: 0.15 }
+};
+const DEFAULT_PERSONA = { tag: 'RACER', corner: 1.0, straight: 1.0, defend: 0.6, attack: 0.6, wear: 1.0, early: 0, mistake: 0.06 };
+
+// Things rivals say on the radio after the player passes them / at the flag
+const RIVAL_LINES = {
+  passed: {
+    VER: ['He just divebombed me. Unbelievable.', 'Give me the pace, I\'ll get him back.'],
+    NOR: ['I braked too late, my mistake.', 'He was quick there. Mega.'],
+    PIA: ['No dramas. We\'ll get him back.', 'Fine. Let\'s focus on our race.'],
+    LEC: ['Nooo! The tyres are gone, I have no grip!', 'What are we doing? I need more pace!'],
+    HAM: ['Tyres are fine, let him go. We\'ll be stronger at the end.', 'Copy. Keep me updated on the gap.'],
+    RUS: ['That was pretty marginal there.', 'Can I have more battery?'],
+    ALO: ['GP2 engine! GP2!', 'Ok. I will be back, don\'t worry.'],
+    ANT: ['Sorry guys, I made a mistake.', 'He was so fast in the braking!'],
+    SAI: ['Smooth operator... not today.', 'Can we try something different?'],
+    HAD: ['Is this guy blind?!', 'He pushed me wide!'],
+    BEA: ['He was very late there.', 'Ok, I\'m pushing to get him back.'],
+    _: ['He got me there.', 'Tyres are dropping, I couldn\'t hold him.', 'Copy, I\'ll try to stay with him.']
+  },
+  finishWin: ['Great race. He was just faster today.', 'Congratulations to him, we\'ll be back.', 'He drove a fantastic race.'],
+  finishLose: ['We had the pace. Strong points today.', 'Good fight with the new guy. He\'s quick.', 'Happy with that. Great race car.']
+};
+
+const TYRE_LIFE = { S: 1.25, M: 0.9, H: 0.65, I: 0.95 };
+const STRAT = {
+  push: { label: 'PUSH', wear: 1.7, pace: 1.012, accel: 1.04 },
+  balanced: { label: 'BALANCED', wear: 1.0, pace: 1.0, accel: 1.0 },
+  conserve: { label: 'CONSERVE', wear: 0.55, pace: 0.982, accel: 0.95 }
+};
+const PIT_SPEED = 22.2; // 80 km/h pit limiter
+const PIT_LANE_M = 320;
+const PIT_STOP_AT = 140;
+const PIT_STOP_S = 2.4;
+
+const radio = { queue: [], cur: null, t: 0, gap: 0, flags: {}, choice: null, cool: {} };
+
+function resetRaceEngineer() {
+  radio.queue = [];
+  radio.cur = null;
+  radio.t = 0;
+  radio.gap = 0;
+  radio.flags = {};
+  radio.choice = null;
+  radio.cool = {};
+  state.passLog = [];
+  state.passedBy = [];
+  state.strategy = 'balanced';
+  state.pit = null;
+  state.fastestLap = null;
+  state.aiBestLap = null;
+  state.pendingPass = [];
+  state.cars.forEach((c) => { c.lapStart = null; });
+  if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel();
+  $('radioCard').classList.add('hidden');
+  $('radioChoices').classList.add('hidden');
+}
+
+// Approximate lap time from the AI speed profile, used to turn progress gaps into seconds
+function estimateRefLap() {
+  const prof = state.speedProfile;
+  if (!prof || !prof.length) return 80;
+  let t = 0;
+  for (const v of prof) t += TRACK_STEP / Math.max(8, v * 0.96);
+  return t;
+}
+
+function gapSeconds(a, b) {
+  return Math.max(0, (a.totalProgress - b.totalProgress) * (state.refLap || 80));
+}
+
+/* --- radio queue --- */
+function sayRadio(msg, opts = {}) {
+  const key = opts.key;
+  if (key) {
+    if (radio.cool[key] && state.raceTime < radio.cool[key]) return;
+    radio.cool[key] = state.raceTime + (opts.cooldown ?? 25);
+  }
+  const item = { who: opts.who || 'RACE ENGINEER', tag: opts.tag || 'TEAM RADIO', color: opts.color || state.playerTeam.color, text: msg, dur: opts.dur || 4.6, choice: opts.choice || null, prio: opts.prio || 0 };
+  if (item.prio >= 2) radio.queue.unshift(item);
+  else if (item.prio === 0 && radio.queue.length >= 2) return;
+  else radio.queue.push(item);
+  if (radio.queue.length > 4) radio.queue.length = 4;
+}
+
+function showRadio(item) {
+  radio.cur = item;
+  radio.t = item.dur;
+  $('radioWho').textContent = item.who;
+  $('radioTag').textContent = item.tag;
+  $('radioBar').style.background = item.color;
+  $('radioText').textContent = `“${item.text}”`;
+  const ch = $('radioChoices');
+  if (item.choice) {
+    radio.choice = item.choice;
+    $('radioOpt1').textContent = `1 · ${item.choice.a.label}`;
+    $('radioOpt2').textContent = `2 · ${item.choice.b.label}`;
+    ch.classList.remove('hidden');
+  } else {
+    ch.classList.add('hidden');
+  }
+  $('radioCard').classList.remove('hidden');
+  // Radio click: two short pips, then an optional synthesized voice for the engineer
+  playBeep(1250, 0.05, 0.05);
+  setTimeout(() => playBeep(1650, 0.05, 0.05), 70);
+  if (state.audioOn && item.who === 'RACE ENGINEER' && typeof speechSynthesis !== 'undefined' && typeof SpeechSynthesisUtterance !== 'undefined') {
+    try {
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(item.text);
+      u.rate = 1.08;
+      u.pitch = 0.92;
+      u.volume = 0.85;
+      speechSynthesis.speak(u);
+    } catch (e) { /* speech is optional */ }
+  }
+}
+
+function resolveChoice(n) {
+  const c = radio.choice;
+  if (!c) return;
+  radio.choice = null;
+  const opt = n === 1 ? c.a : c.b;
+  $('radioChoices').classList.add('hidden');
+  opt.run();
+  radio.t = Math.min(radio.t, 0.6);
+  playBeep(n === 1 ? 900 : 620, 0.08, 0.08);
+}
+
+function setStrategy(mode, silent) {
+  state.strategy = mode;
+  $('hudStrat').textContent = STRAT[mode].label;
+  if (!silent) showBanner(`STRATEGY · ${STRAT[mode].label}`, 1300);
+}
+
+function tyreGrip(p) {
+  // Fresh tyres = full grip, a worn-out set loses ~14%; slicks in the rain are treacherous
+  const wet = state.theme === 'storm';
+  const wetPenalty = wet && p.compound !== 'I' ? 0.9 : (!wet && p.compound === 'I' ? 0.94 : 1);
+  return (0.86 + 0.14 * (p.tyre ?? 100) / 100) * wetPenalty;
+}
+
+function updateTyres(p, dt, lateral, braking) {
+  const base = (0.18 + Math.min(1, Math.abs(p.speed) / 90) * 0.22) * (p.isPlayer ? 0.36 : 0.3);
+  const stress = 1 + lateral * 1.6 + (braking ? 0.5 : 0);
+  const strat = p.isPlayer ? STRAT[state.strategy].wear : 1;
+  const manage = !p.isPlayer && (p.tyre ?? 100) < 25 ? 0.4 : 1;
+  p.tyre = Math.max(0, (p.tyre ?? 100) - manage * base * stress * strat * (TYRE_LIFE[p.compound] || 1) * (p.persona ? p.persona.wear : 1) * dt);
+}
+
+/* --- pit stop --- */
+function startPitLane() {
+  state.pit = { stage: 'lane', s: 0, stopT: 0 };
+  showBanner('PIT LANE · LIMITER 80', 1600);
+}
+
+function updatePit(p, dt) {
+  const pit = state.pit;
+  if (!pit || pit.stage === 'called') return null;
+  pit.s += Math.max(0, p.speed) * dt;
+  if (pit.stage === 'lane' && pit.s >= PIT_STOP_AT) {
+    pit.stage = 'stopped';
+    pit.stopT = PIT_STOP_S;
+    p.speed = 0;
+    showBanner('PIT STOP', 1200);
+    playBeep(520, 0.1, 0.1);
+  } else if (pit.stage === 'stopped') {
+    p.speed = 0;
+    pit.stopT -= dt;
+    if (pit.stopT <= 0) {
+      p.compound = state.theme === 'storm' ? 'I' : (p.lap >= TOTAL_LAPS ? 'S' : 'M');
+      p.tyre = 100;
+      pit.stage = 'exit';
+      showBanner(`${PIT_STOP_S.toFixed(1)}s STOP · ${({ S: 'SOFTS', M: 'MEDIUMS', I: 'INTERS' })[p.compound]}`, 1600);
+      sayRadio(`Good stop. ${({ S: 'Softs', M: 'Mediums', I: 'Inters' })[p.compound]} fitted, release, release!`, { prio: 2, dur: 3.6 });
+      playBeep(980, 0.12, 0.12);
+    }
+  } else if (pit.stage === 'exit' && pit.s >= PIT_LANE_M) {
+    state.pit = null;
+    showBanner('PIT EXIT · LIMITER OFF', 1200);
+    return null;
+  }
+  return pit.stage;
+}
+
+/* --- per-AI behaviour: personality pace, tyre wear, mistakes, attack/defend lanes --- */
+function updateAiBehaviour(ai, player, dt, desiredSpeed) {
+  const per = ai.persona || DEFAULT_PERSONA;
+  const L = state.trackLen;
+  // Corner/straight skill
+  let v = desiredSpeed * (desiredSpeed < 62 ? per.corner : per.straight);
+  // Quali-style early pace that fades; tyre wear fades everyone
+  v *= 1 + per.early * Math.max(0, 1.4 - (ai.lap - 1 + ai.u));
+  v *= 0.965 + 0.035 * (ai.tyre ?? 100) / 100;
+  // Mistakes: running wide, a lock-up into a corner
+  if (ai.mistakeU == null && Math.random() < dt * per.mistake * 0.012) {
+    ai.mistakeU = (ai.u + 0.05 + Math.random() * 0.2) % 1;
+  }
+  if (ai.mistakeU != null && Math.abs(ai.u - ai.mistakeU) < 0.004 && desiredSpeed < 70) {
+    ai.mistakeU = null;
+    ai.mistakeT = 1.6;
+    ai.laneTarget = Math.sign(ai.laneOffset || 1) * TRACK_HALF_W * 0.95;
+    const dS = (ai.totalProgress - player.totalProgress) * L;
+    if (dS > 0 && dS < 260) sayRadio(`${ai.code} has run wide ahead! Chance here.`, { key: 'mistake', cooldown: 20 });
+  }
+  if (ai.mistakeT > 0) {
+    ai.mistakeT -= dt;
+    v *= 0.62;
+  }
+  // Racecraft vs the player
+  const dS = (ai.totalProgress - player.totalProgress) * L;
+  const pLat = player.lat || 0;
+  if (dS > 0 && dS < 32 && player.speed > 25 && !state.pit) {
+    // Player is right behind: defend by covering the inside / the player's line
+    if (Math.random() < per.defend * dt * 2.2) {
+      ai.laneTarget = Math.max(-TRACK_HALF_W * 0.6, Math.min(TRACK_HALF_W * 0.6, pLat));
+      ai.laneTimer = 1.2;
+    }
+  } else if (dS < 0 && dS > -28 && !state.pit) {
+    // AI right behind the player: pull out of the tow and attack the other side
+    v *= 1 + per.attack * 0.018;
+    if (Math.abs(ai.laneOffset - pLat) < 2.6) {
+      ai.laneTarget = (pLat >= 0 ? -1 : 1) * TRACK_HALF_W * 0.55;
+      ai.laneTimer = 1.5;
+    }
+  }
+  // Give a pitting player room
+  if (state.pit && Math.abs(dS) < 70) {
+    ai.laneTarget = (pLat >= 0 ? -1 : 1) * TRACK_HALF_W * 0.58;
+    ai.laneTimer = 1;
+  }
+  updateTyres(ai, dt, Math.min(1, (ai.speed * ai.speed * (sampleTrack(ai.u).curv || 0)) / 280), ai.brake > 0.5);
+  return v;
+}
+
+/* --- engineer logic: called each racing frame --- */
+function updateRaceEngineer(dt) {
+  const p = state.player;
+  const f = radio.flags;
+  const sorted = [...state.cars].sort((a, b) => a.pos - b.pos);
+  const ahead = sorted[p.pos - 2];
+  const behind = sorted[p.pos];
+
+  if (!f.start && state.raceTime > 5) {
+    f.start = true;
+    const gained = state.gridPos - p.pos;
+    if (gained > 0) sayRadio(`Great launch! Up ${gained} place${gained > 1 ? 's' : ''}, P${p.pos}.`);
+    else if (gained < 0) sayRadio(`Lost ${-gained} at the start, P${p.pos}. Long way to go, stay calm.`);
+    else sayRadio(`Clean start, holding P${p.pos}. Tyres need a lap to come in.`);
+    if (state.theme === 'storm') sayRadio('Track is soaking. Careful on the white lines and kerbs.', { dur: 4 });
+  }
+  if (!f.planAsked && state.raceTime > 22 && p.lap === 1) {
+    f.planAsked = true;
+    sayRadio('How do you want to run this stint?', {
+      prio: 1, dur: 8,
+      choice: {
+        a: { label: 'PUSH', run: () => { setStrategy('push'); sayRadio('Copy, push mode. Watch those rears.', { dur: 3 }); } },
+        b: { label: 'CONSERVE', run: () => { setStrategy('conserve'); sayRadio('Copy, saving tyres. We\'ll attack at the end.', { dur: 3 }); } }
+      }
+    });
+  }
+  if (ahead && state.raceTime > 9) {
+    const g = gapSeconds(ahead, p);
+    if (g < 0.9 && g > 0.25 && !radio.cool['drsc_' + ahead.code]) {
+      radio.cool['drsc_' + ahead.code] = 1;
+      const tag = (ahead.persona || DEFAULT_PERSONA).tag.toLowerCase().replace(/\b\w/g, (m) => m.toUpperCase());
+      sayRadio(`${ahead.code} is within a second, DRS is yours. They call him '${tag}', expect a fight.`, { key: 'drs', cooldown: 30 });
+    }
+  }
+  if (behind) {
+    const g = gapSeconds(p, behind);
+    if (g < 0.5 && g > 0.12 && state.raceTime > 15) sayRadio(`${behind.code} is right behind, ${g.toFixed(1)}s. Defend into the next braking zone.`, { key: 'def', cooldown: 35 });
+  }
+  const t = p.tyre ?? 100;
+  if (!f.tyre60 && t < 60) { f.tyre60 = true; sayRadio(`Tyres at ${Math.round(t)}%. Look after the fronts.`); }
+  if (!f.tyre40 && t < 45 && p.lap < TOTAL_LAPS && !state.pit) {
+    f.tyre40 = true;
+    sayRadio('Tyres are going off. Box this lap?', {
+      prio: 2, dur: 9,
+      choice: {
+        a: { label: 'BOX BOX', run: () => { state.pit = { stage: 'called' }; showBanner('BOX THIS LAP', 1500); sayRadio('Box, box. Confirm pit entry on the main straight.', { dur: 3 }); } },
+        b: { label: 'STAY OUT', run: () => { setStrategy('conserve'); sayRadio('Stay out, understood. Manage the tyres.', { dur: 3 }); } }
+      }
+    });
+  }
+  if (!f.tyreLast && t < 35 && p.lap === TOTAL_LAPS) { f.tyreLast = true; sayRadio('Tyres are finished, just bring it home. Smooth on the throttle.'); }
+  if (state.theme === 'storm' && p.compound !== 'I' && !f.wetAsk && state.raceTime > 35 && !state.pit && p.lap < TOTAL_LAPS) {
+    f.wetAsk = true;
+    sayRadio('Rain is getting heavier. Box for inters?', {
+      prio: 2, dur: 9,
+      choice: {
+        a: { label: 'BOX · INTERS', run: () => { state.pit = { stage: 'called' }; showBanner('BOX THIS LAP', 1500); } },
+        b: { label: 'STAY ON SLICKS', run: () => sayRadio('Copy. It\'s your call, be careful.', { dur: 3 }) }
+      }
+    });
+  }
+
+  confirmPasses();
+  // Queue playback
+  if (radio.cur) {
+    radio.t -= dt;
+    if (radio.t <= 0) {
+      if (radio.choice) resolveChoice(2);
+      radio.cur = null;
+      radio.gap = 2.5;
+      $('radioCard').classList.add('hidden');
+    }
+  } else if (radio.gap > 0) {
+    radio.gap -= dt;
+  } else if (radio.queue.length) {
+    showRadio(radio.queue.shift());
+  }
+}
+
+// Hooks fired by the race loop
+function onPlayerOvertake(passed) {
+  if (!passed || passed.isPlayer) return;
+  state.pendingPass = state.pendingPass.filter((x) => x.car !== passed);
+  state.pendingPass.push({ car: passed, gain: true, t: state.raceTime });
+}
+function onPlayerPassed(by) {
+  if (!by || by.isPlayer) return;
+  state.pendingPass = state.pendingPass.filter((x) => x.car !== by);
+  state.pendingPass.push({ car: by, gain: false, t: state.raceTime });
+}
+// Only talk about a position change once it has stuck for a few seconds (no radio spam in side-by-side fights)
+function confirmPasses() {
+  const p = state.player;
+  const keep = [];
+  for (const x of state.pendingPass) {
+    if (state.raceTime - x.t < 2.6) { keep.push(x); continue; }
+    const ahead = p.totalProgress > x.car.totalProgress;
+    if (x.gain && ahead) confirmedOvertake(x.car);
+    else if (!x.gain && !ahead) confirmedLoss(x.car);
+  }
+  state.pendingPass = keep;
+}
+function confirmedOvertake(passed) {
+  if (radio.cool['pc_' + passed.code] && state.raceTime < radio.cool['pc_' + passed.code]) return;
+  radio.cool['pc_' + passed.code] = state.raceTime + 40;
+  state.passLog.push(passed.code);
+  const per = passed.persona || DEFAULT_PERSONA;
+  sayRadio(`Great move on ${passed.code}! P${state.player.pos}.${per.defend > 0.8 ? ' He\'ll fight back.' : ''}`, { key: 'pass', cooldown: 14 });
+  const lines = RIVAL_LINES.passed[passed.code] || RIVAL_LINES.passed._;
+  if (Math.random() < 0.6) {
+    sayRadio(lines[Math.floor(Math.random() * lines.length)], { who: passed.code, tag: 'RIVAL RADIO', color: passed.color, key: 'rival_' + passed.code, cooldown: 40, dur: 3.8 });
+  }
+}
+
+function confirmedLoss(by) {
+  if (radio.cool['pl_' + by.code] && state.raceTime < radio.cool['pl_' + by.code]) return;
+  radio.cool['pl_' + by.code] = state.raceTime + 40;
+  state.passedBy.push(by.code);
+  sayRadio(`${by.code} got by. Stay close, use the tow.`, { key: 'lost', cooldown: 20 });
+}
+
+function onPlayerLap(lapTime, newLap) {
+  const pb = state.fastestLap == null || lapTime < state.fastestLap;
+  if (pb) state.fastestLap = lapTime;
+  if (state.aiBestLap != null && lapTime < state.aiBestLap) sayRadio(`Purple lap! ${formatTime(lapTime)}, fastest of the race.`, { key: 'fl', cooldown: 30 });
+  else if (pb && newLap > 2) sayRadio(`Personal best, ${formatTime(lapTime)}. Leader's best is ${formatTime(state.aiBestLap)}.`, { key: 'fl', cooldown: 30 });
+  if (newLap === TOTAL_LAPS) sayRadio('Final lap! Everything you\'ve got.', { prio: 2, dur: 3.6 });
+}
+
+function buildFinishBanter() {
+  const p = state.player;
+  const sorted = [...state.cars].sort((a, b) => a.pos - b.pos);
+  const items = [];
+  const eng = p.pos === 1 ? 'P1! Get in there! What a drive!' : p.pos <= 3 ? `P${p.pos}, podium! Fantastic job.` : p.pos <= 10 ? `P${p.pos}, good points today. Well driven.` : `P${p.pos}. Tough one, we'll learn from it.`;
+  items.push({ who: 'RACE ENGINEER', tag: 'TEAM RADIO', color: state.playerTeam.color, q: eng });
+  const winner = sorted[0];
+  if (winner && !winner.isPlayer) {
+    const arr = RIVAL_LINES.finishLose;
+    items.push({ who: winner.code, tag: `P1 · ${(winner.persona || DEFAULT_PERSONA).tag}`, color: winner.color, q: arr[Math.floor(Math.random() * arr.length)] });
+  }
+  const victim = state.passLog.length ? state.cars.find((c) => c.code === state.passLog[state.passLog.length - 1]) : sorted[p.pos];
+  if (victim && !victim.isPlayer && victim !== winner) {
+    const arr = RIVAL_LINES.finishWin;
+    items.push({ who: victim.code, tag: `P${victim.pos} · ${(victim.persona || DEFAULT_PERSONA).tag}`, color: victim.color, q: arr[Math.floor(Math.random() * arr.length)] });
+  }
+  $('finishBanter').innerHTML = items.map((it) => `<div class="banter-item" style="border-left-color:${it.color}"><div class="banter-who">${it.who}<span>${it.tag}</span></div><div class="banter-quote">“${it.q}”</div></div>`).join('');
+}
+
 function stepGame(dt) {
   if (state.bannerTimer > 0) {
     state.bannerTimer -= dt;
@@ -3585,18 +4001,24 @@ function stepGame(dt) {
   else player.ers = Math.min(100, player.ers + dt * (input.brake ? 16 : 6.5));
 
   const isWet = state.theme === 'storm';
-  const wetGrip = isWet ? 0.84 : 1.0;
+  const wetGrip = (isWet ? 0.84 : 1.0) * tyreGrip(player);
+  const strat = STRAT[state.strategy] || STRAT.balanced;
+  const pitStage = updatePit(player, dt);
   // metres per second: 89 m/s = 320 km/h, DRS/ERS and a tow add the last few km/h like the real cars
-  const maxSpeed = (offTrack ? 40 : (isWet ? 80 : 88)) + (boosting ? 4.5 : 0) + (inSlipstream ? 2.5 : 0);
+  const maxSpeed = pitStage ? PIT_SPEED : ((offTrack ? 40 : (isWet ? 80 : 88)) * strat.pace + (boosting ? 4.5 : 0) + (inSlipstream ? 2.5 : 0));
   // F1 traction: ~1.2g off the line, fading with drag towards top speed
-  const accelRate = (boosting ? 13 : 11.5) * (isWet ? 0.8 : 1.0);
+  const accelRate = (boosting ? 13 : 11.5) * (isWet ? 0.8 : 1.0) * strat.accel;
 
   let autoBrake = false;
   if (state.autopilot) {
     const want = profileSpeed(player.u + 6 / state.trackLen) * (isWet ? 0.85 : 0.97);
     autoBrake = player.speed > want + 1.5;
   }
-  if (input.gas && !autoBrake) {
+  if (pitStage === 'stopped') {
+    player.speed = 0;
+  } else if (pitStage && player.speed > PIT_SPEED) {
+    player.speed = Math.max(PIT_SPEED, player.speed - 30 * dt);
+  } else if ((input.gas || (pitStage && state.autopilot)) && !autoBrake) {
     player.speed += accelRate * Math.max(0.06, 1 - (player.speed / maxSpeed) ** 2) * dt;
     if (player.speed > maxSpeed) player.speed += (maxSpeed - player.speed) * Math.min(1, dt * 2);
   } else if (input.brake || autoBrake) {
@@ -3626,6 +4048,7 @@ function stepGame(dt) {
     steerInput = Math.max(-1, Math.min(1, diff * 3));
   }
   player.steerAngle += (steerInput * 0.42 - player.steerAngle) * Math.min(1, dt * 14);
+  updateTyres(player, dt, Math.min(1, Math.abs(player.steerAngle) * Math.min(1, Math.abs(player.speed) / 50) * 2.2), input.brake || autoBrake);
   // Yaw rate limited by lateral grip (~5g with downforce), so fast corners need a real radius
   const av = Math.abs(player.speed);
   const gripLat = (30 + 22 * Math.min(1, av / 70)) * wetGrip;
@@ -3637,6 +4060,7 @@ function stepGame(dt) {
 
   // Soft outer safety barrier so player never gets lost
   const after = findNearestTrackPoint(player.wx, player.wz, player.hintIdx);
+  player.lat = after.latDist;
   const sign = Math.sign(after.latDist) || 1;
   // Walls on the inside of tight corners are pulled in by safeOffset, so collide with those too
   const maxAllowedLat = Math.min(TRACK_HALF_W + 5.4, Math.abs(safeOffset(after.pt, sign * (TRACK_HALF_W + 5.7))) - 0.6);
@@ -3668,6 +4092,8 @@ function stepGame(dt) {
         if (player.lap > TOTAL_LAPS) {
           finishRace();
         } else {
+          onPlayerLap(lapTime, player.lap);
+          if (state.pit && state.pit.stage === 'called') startPitLane();
           showBanner(`LAP ${player.lap} / ${TOTAL_LAPS}`, 1800);
           playBeep(660, 0.18, 0.14);
         }
@@ -3690,7 +4116,7 @@ function stepGame(dt) {
   for (const ai of state.cars) {
     if (ai.isPlayer) continue;
     const pt = sampleTrack(ai.u);
-    const desiredSpeed = profileSpeed(ai.u + 4 / state.trackLen) * ai.targetPace * (state.theme === 'storm' ? 0.86 : 1);
+    const desiredSpeed = updateAiBehaviour(ai, player, dt, profileSpeed(ai.u + 4 / state.trackLen) * ai.targetPace * (state.theme === 'storm' ? 0.86 : 1));
     if (desiredSpeed > ai.speed) ai.speed += Math.min(desiredSpeed - ai.speed, 13 * Math.max(0.1, 1 - (ai.speed / 92) ** 2) * dt);
     else ai.speed = Math.max(desiredSpeed, ai.speed - 46 * dt);
     ai.brake = desiredSpeed < ai.speed - 1.5 ? 1 : 0;
@@ -3700,7 +4126,14 @@ function stepGame(dt) {
     const oldU = ai.u;
     ai.u = (ai.u + du) % 1;
     if (oldU > 0.85 && ai.u < 0.15) {
-      if (ai.totalProgress >= 0) ai.lap++;
+      if (ai.totalProgress >= 0) {
+        if (ai.lapStart != null) {
+          const lt = state.raceTime - ai.lapStart;
+          if (lt > 12 && (state.aiBestLap == null || lt < state.aiBestLap)) state.aiBestLap = lt;
+        }
+        ai.lapStart = state.raceTime;
+        ai.lap++;
+      }
     }
     const aiBase = ai.totalProgress < 0 && ai.u > 0.7 ? -1 : (ai.lap - 1);
     ai.totalProgress = aiBase + ai.u;
@@ -3722,7 +4155,7 @@ function stepGame(dt) {
     const dz = player.wz - ai.wz;
     const dist = Math.hypot(dx, dz);
     const sameLevel = Math.abs(sampleTrack(ai.u).y - sampleTrack(player.u).y) < 2.5;
-    if (sameLevel && dist > 0.01 && dist < 3.4) {
+    if (sameLevel && dist > 0.01 && dist < 3.4 && !state.pit) {
       const push = (3.4 - dist) * 0.65;
       player.wx += (dx / dist) * push;
       player.wz += (dz / dist) * push;
@@ -3736,11 +4169,17 @@ function stepGame(dt) {
   const prevPlayerPos = player.pos;
   const sorted = [...state.cars].sort((a, b) => b.totalProgress - a.totalProgress);
   sorted.forEach((c, idx) => { c.pos = idx + 1; });
-  if (player.pos < prevPlayerPos && state.raceTime > 2.5 && !state.autopilot) {
+  if (player.pos < prevPlayerPos && state.raceTime > 2.5) {
     const passed = sorted[player.pos];
-    showBanner(`▲ P${player.pos} · OVERTAKE${passed ? ' ON ' + passed.code : ''}!`, 1250);
-    playBeep(740, 0.11, 0.09);
+    if (!state.autopilot) {
+      showBanner(`▲ P${player.pos} · OVERTAKE${passed ? ' ON ' + passed.code : ''}!`, 1250);
+      playBeep(740, 0.11, 0.09);
+    }
+    if (state.raceTime > 6) onPlayerOvertake(passed);
+  } else if (player.pos > prevPlayerPos && state.raceTime > 6 && !state.pit) {
+    onPlayerPassed(sorted[player.pos - 2]);
   }
+  updateRaceEngineer(dt);
 
   // Update sparks
   for (let i = 0; i < sparkVel.length; i++) {
@@ -4201,6 +4640,11 @@ function finishRace() {
   $('finTotal').textContent = formatTime(state.raceTime);
   $('finBest').textContent = state.bestLap ? formatTime(state.bestLap) : formatTime(state.raceTime / TOTAL_LAPS);
   $('finTop').textContent = `${state.topSpeed} KM/H`;
+  buildFinishBanter();
+  radio.queue = [];
+  radio.cur = null;
+  radio.choice = null;
+  $('radioCard').classList.add('hidden');
   $('finishModal').classList.remove('hidden');
   playBeep(880, 0.25, 0.18);
 }
@@ -4353,6 +4797,16 @@ function renderHud() {
     leds[i].className = i < lit ? (i < 5 ? 'g' : i < 9 ? 'r' : 'p') : '';
   }
 
+  const ty = Math.round(p.tyre ?? 100);
+  const tf = $('hudTyreFill');
+  tf.style.width = `${ty}%`;
+  tf.style.backgroundColor = ty > 60 ? '#22c55e' : ty > 35 ? '#facc15' : '#ef4444';
+  $('hudTyrePct').textContent = `${ty}%`;
+  const ring = $('hudTyreRing');
+  ring.textContent = p.compound;
+  ring.className = `tyre-ring ${({ S: 'soft', M: 'med', H: 'hard', I: 'inter' })[p.compound] || 'soft'}`;
+  if (state.pit) $('hudStrat').textContent = state.pit.stage === 'called' ? 'BOX LAP' : 'PIT LANE';
+  else $('hudStrat').textContent = STRAT[state.strategy].label;
   $('hudErsFill').style.width = `${Math.round(p.ers)}%`;
   $('hudErsPct').textContent = `${Math.round(p.ers)}%`;
   const drsEl = $('hudDrs');
@@ -4364,7 +4818,7 @@ function renderHud() {
   const start = Math.max(0, Math.min(sorted.length - 5, p.pos - 3));
   const slice = sorted.slice(start, start + 5);
   $('miniTower').innerHTML = slice.map((c) => {
-    const gap = c.pos === 1 ? 'LDR' : `+${Math.max(0, (sorted[0].totalProgress - c.totalProgress) * 52).toFixed(1)}s`;
+    const gap = c.pos === 1 ? 'LDR' : `+${gapSeconds(sorted[0], c).toFixed(1)}s`;
     return `<div class="mt-row ${c.isPlayer ? 'is-player' : ''}">
       <span class="mt-pos">${c.pos}</span>
       <span class="mt-bar" style="background:${c.color}"></span>
@@ -4423,6 +4877,8 @@ function bindEvents() {
       showBanner(`WEATHER: ${next.toUpperCase()}`, 1100);
     }
     if (e.code === 'KeyR') resetCarToTrack();
+    if (e.code === 'Digit1' || e.code === 'Numpad1') resolveChoice(1);
+    if (e.code === 'Digit2' || e.code === 'Numpad2') resolveChoice(2);
     if (e.code === 'KeyB') state.lookBack = true;
     if (e.code === 'KeyP' && (state.phase === 'racing' || state.phase === 'countdown')) setCamMode(state.camMode === 'photo' ? (state.prevCam || 'chase') : 'photo');
     if (e.code === 'KeyM') toggleAudio();
@@ -4464,6 +4920,11 @@ function bindEvents() {
     if (b) setCamMode(b.dataset.cam);
   });
   $('btnAudio').addEventListener('click', toggleAudio);
+  $('radioChoices').addEventListener('click', (e) => {
+    const b = e.target.closest('.radio-opt');
+    if (b) resolveChoice(+b.dataset.choice);
+  });
+  $('radioChoices').addEventListener('pointerdown', (e) => e.stopPropagation());
   $('btnRestart').addEventListener('click', startCountdown);
   $('btnHudMenu').addEventListener('click', () => {
     const open = $('hudTR').classList.toggle('open');
@@ -4474,6 +4935,7 @@ function bindEvents() {
     countdownTimers.forEach(clearTimeout);
     countdownTimers = [];
     if (state.camMode === 'photo') setCamMode(state.prevCam || 'chase');
+    resetRaceEngineer();
     state.phase = 'menu';
     $('finishModal').classList.add('hidden');
     $('startLights').classList.add('hidden');
@@ -4543,6 +5005,7 @@ function setCamMode(mode) {
 function toggleAudio() {
   state.audioOn = !state.audioOn;
   $('btnAudio').textContent = state.audioOn ? 'SFX ON' : 'SFX OFF';
+  if (!state.audioOn && typeof speechSynthesis !== 'undefined') speechSynthesis.cancel();
   if (state.audioOn) initAudio();
 }
 

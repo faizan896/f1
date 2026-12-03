@@ -47,6 +47,21 @@
     </div>
 
     <div class="mini-tower" id="miniTower"></div>
+
+    <!-- RACE ENGINEER / RIVAL TEAM RADIO CARD -->
+    <div class="radio-card hidden" id="radioCard">
+      <div class="radio-head">
+        <span class="radio-bar" id="radioBar"></span>
+        <span class="radio-who" id="radioWho">RACE ENGINEER</span>
+        <span class="radio-tag" id="radioTag">TEAM RADIO</span>
+        <span class="radio-wave"><i></i><i></i><i></i><i></i><i></i></span>
+      </div>
+      <div class="radio-text" id="radioText"></div>
+      <div class="radio-choices hidden" id="radioChoices">
+        <button class="radio-opt" id="radioOpt1" data-choice="1"></button>
+        <button class="radio-opt" id="radioOpt2" data-choice="2"></button>
+      </div>
+    </div>
   </div>
 
   <!-- TOP-RIGHT HUD: CONTROLS -->
@@ -110,7 +125,13 @@
       <div class="ers-track"><div class="ers-fill" id="hudErsFill"></div></div>
       <span class="ers-pct" id="hudErsPct">100%</span>
     </div>
-    <div class="controls-hint">W/↑ GAS · S/↓ BRK · A/D STEER · SPACE BOOST · C CAM · B LOOK BACK · P PHOTO · T WEATHER · R RESET</div>
+    <div class="tyre-row">
+      <span class="tyre-ring soft" id="hudTyreRing">S</span>
+      <span class="tyre-lbl" id="hudStrat">BALANCED</span>
+      <div class="ers-track"><div class="tyre-fill" id="hudTyreFill"></div></div>
+      <span class="ers-pct" id="hudTyrePct">100%</span>
+    </div>
+    <div class="controls-hint">W/↑ GAS · S/↓ BRK · A/D STEER · SPACE BOOST · 1/2 RADIO · C CAM · B LOOK BACK · P PHOTO · T WEATHER</div>
   </div>
 
   <!-- MOBILE TOUCH CONTROLS (shown on touch/narrow viewports) -->
@@ -202,6 +223,7 @@
         <div class="f-stat"><span>BEST LAP</span><strong id="finBest">0:51.882</strong></div>
         <div class="f-stat"><span>TOP SPEED</span><strong id="finTop">334 KM/H</strong></div>
       </div>
+      <div class="finish-banter" id="finishBanter"></div>
       <button class="cta-race" id="btnPlayAgain">RACE AGAIN</button>
     </div>
   </div>
