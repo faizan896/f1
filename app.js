@@ -21,7 +21,7 @@ const RAW_TO_UNITS = 0.1; // OpenF1 decimetres -> metres: the world is true 1:1 
 const TRACK_STEP = 4; // resampled centre-line spacing in metres
 const CIRCUITS = {
   lusail: { file: 'lusail-track.json', name: 'LUSAIL', gp: 'QATAR GRAND PRIX', kicker: 'LUSAIL INTERNATIONAL CIRCUIT', biome: 'desert', halfW: 7.5, runoff: 0x64748b, gravel: '#e3bf86' },
-  monaco: { file: 'monaco-track.json', name: 'MONACO', gp: 'MONACO GRAND PRIX', kicker: 'CIRCUIT DE MONACO', biome: 'harbor', halfW: 5.6, grip: 0.62, runoff: 0xa8a29e, gravel: null, tunnel: [0.455, 0.53] },
+  monaco: { file: 'monaco-track.json', name: 'MONACO', gp: 'MONACO GRAND PRIX', kicker: 'CIRCUIT DE MONACO', biome: 'harbor', halfW: 5.6, grip: 0.9, runoff: 0xa8a29e, gravel: null, tunnel: [0.455, 0.53] },
   monza:  { file: 'monza-track.json',  name: 'MONZA',  gp: 'ITALIAN GRAND PRIX', kicker: 'AUTODROMO NAZIONALE MONZA', biome: 'forest', halfW: 7.2, runoff: 0x5b6472, gravel: '#cdbf9c', paint: 0x15803d },
   suzuka: { file: 'suzuka-track.json', name: 'SUZUKA', gp: 'JAPANESE GRAND PRIX', kicker: 'SUZUKA INTERNATIONAL RACING COURSE', biome: 'park', halfW: 6.8, runoff: 0x4d7c0f, gravel: '#d8c9a3', bridge: { u: 0.844, height: 7.5, sigma: 0.012 } }
 };
@@ -119,7 +119,27 @@ function initAudio() {
 
   engOsc1.start();
   engOsc2.start();
+
+  // Tyre squeal: filtered noise, and a low kerb rumble
+  const len = audioCtx.sampleRate * 1.5;
+  const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) ch[i] = Math.random() * 2 - 1;
+  const noise = audioCtx.createBufferSource();
+  noise.buffer = buf; noise.loop = true;
+  squealFilter = audioCtx.createBiquadFilter();
+  squealFilter.type = 'bandpass'; squealFilter.frequency.value = 1500; squealFilter.Q.value = 9;
+  squealGain = audioCtx.createGain(); squealGain.gain.value = 0;
+  noise.connect(squealFilter); squealFilter.connect(squealGain); squealGain.connect(audioCtx.destination);
+  noise.start();
+  rumbleOsc = audioCtx.createOscillator();
+  rumbleOsc.type = 'square'; rumbleOsc.frequency.value = 38;
+  const rf = audioCtx.createBiquadFilter(); rf.type = 'lowpass'; rf.frequency.value = 160;
+  rumbleGain = audioCtx.createGain(); rumbleGain.gain.value = 0;
+  rumbleOsc.connect(rf); rf.connect(rumbleGain); rumbleGain.connect(audioCtx.destination);
+  rumbleOsc.start();
 }
+let squealFilter = null, squealGain = null, rumbleOsc = null, rumbleGain = null;
 
 function playBeep(freq = 440, dur = 0.14, vol = 0.12) {
   if (!state.audioOn || !audioCtx) return;
@@ -140,14 +160,25 @@ function updateEngineAudio(player) {
   const t = audioCtx.currentTime;
   if (!state.audioOn || state.phase === 'menu' || state.phase === 'finished') {
     engGain.gain.setTargetAtTime(0, t, 0.08);
+    if (squealGain) { squealGain.gain.setTargetAtTime(0, t, 0.08); rumbleGain.gain.setTargetAtTime(0, t, 0.08); }
     return;
+  }
+  if (squealGain && player.phys) {
+    const sq = Math.max(player.slide || 0, player.lockup ? 0.8 : 0, (player.wheelspin || 0) * 0.7) * Math.min(1, Math.abs(player.speed) / 15);
+    squealGain.gain.setTargetAtTime(sq * 0.05, t, 0.05);
+    squealFilter.frequency.setTargetAtTime(1100 + sq * 900 + (player.lockup ? 500 : 0), t, 0.05);
+    const kerb = player.onKerb && Math.abs(player.speed) > 15 ? 1 : 0;
+    rumbleOsc.frequency.setTargetAtTime(22 + Math.abs(player.speed) * 0.55, t, 0.05);
+    rumbleGain.gain.setTargetAtTime(kerb * 0.07, t, 0.03);
   }
   const rpmNorm = Math.max(0, Math.min(1, (player.rpm - 4500) / 8500));
   const baseFreq = 68 + rpmNorm * 195 + (player.drs ? 24 : 0);
   engOsc1.frequency.setTargetAtTime(baseFreq, t, 0.03);
   engOsc2.frequency.setTargetAtTime(baseFreq * 1.98, t, 0.03);
-  engFilter.frequency.setTargetAtTime(340 + rpmNorm * 1450 + (input.gas ? 320 : 0), t, 0.04);
-  const targetVol = state.phase === 'countdown' ? 0.045 : (0.04 + rpmNorm * 0.065 + (input.gas ? 0.025 : 0));
+  const thr = player.phys ? player.phys.thr : (input.gas ? 1 : 0);
+  const cut = player.phys && (player.phys.limiter || player.phys.shiftT > 0) ? 0.45 : 1;
+  engFilter.frequency.setTargetAtTime((340 + rpmNorm * 1450 + thr * 380) * cut, t, 0.02);
+  const targetVol = state.phase === 'countdown' ? 0.045 : (0.035 + rpmNorm * 0.06 + thr * 0.03) * cut;
   engGain.gain.setTargetAtTime(targetVol, t, 0.05);
 }
 
@@ -320,24 +351,37 @@ function buildTrackGrid(pts) {
 // Realistic speed trace: corner speed from lateral grip, then braking/traction limits along the lap
 function buildSpeedProfile(pts, grip = 1) {
   const n = pts.length;
-  const V_MAX = 92, A_LAT = 46 * grip, A_BRK = 46, A_ACC = 11;
+  // Same grip, downforce, drag and power numbers as the player's car (see CAR), so the AI drives the car's real limit
+  const V_MAX = 89;
+  const latA = (vv) => gripAccel(vv, CAR.mu * grip) * 0.97;
+  const aBrk = (vv) => gripAccel(vv, CAR.mu * grip) * 0.93 + (CAR.cd * vv * vv) / CAR.m;
+  const aAcc = (vv) => Math.min(gripAccel(vv, CAR.mu * grip) * 0.5, enginePower(11000) / (CAR.m * Math.max(vv, 5))) - (CAR.cd * vv * vv) / CAR.m;
   const v = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     let k = 0;
-    for (let j = -3; j <= 3; j++) k += Math.abs(pts[(i + j + n) % n].kc || 0);
-    k /= 7;
-    v[i] = Math.min(V_MAX, Math.sqrt(A_LAT / Math.max(1e-5, k)));
+    let kPeak = 0;
+    for (let j = -3; j <= 3; j++) {
+      const kj = Math.abs(pts[(i + j + n) % n].kc || 0);
+      k += kj;
+      if (Math.abs(j) <= 1) kPeak = Math.max(kPeak, kj);
+    }
+    // Tight hairpins: the averaged curvature underestimates the apex, so respect most of the peak
+    k = Math.max(k / 7, kPeak * 0.8);
+    // Solve v^2 * k = latA(v): corner speed with downforce (fixed-point, converges in a few steps)
+    let vc = 30;
+    for (let it = 0; it < 14; it++) vc = Math.min(V_MAX, Math.sqrt(latA(vc) / Math.max(1e-5, k)));
+    v[i] = vc;
   }
   for (let pass = 0; pass < 2; pass++) {
     for (let i = n - 1; i >= 0; i--) {
       const nx = (i + 1) % n;
       const ds = Math.hypot(pts[nx].x - pts[i].x, pts[nx].z - pts[i].z);
-      v[i] = Math.min(v[i], Math.sqrt(v[nx] * v[nx] + 2 * A_BRK * ds));
+      v[i] = Math.min(v[i], Math.sqrt(v[nx] * v[nx] + 2 * aBrk(v[nx]) * ds));
     }
     for (let i = 0; i < n; i++) {
       const pv = (i - 1 + n) % n;
       const ds = Math.hypot(pts[i].x - pts[pv].x, pts[i].z - pts[pv].z);
-      v[i] = Math.min(v[i], Math.sqrt(v[pv] * v[pv] + 2 * A_ACC * ds * (1 - v[pv] / (V_MAX * 1.08))));
+      v[i] = Math.min(v[i], Math.sqrt(v[pv] * v[pv] + 2 * Math.max(0, aAcc(v[pv])) * ds));
     }
   }
   state.speedProfile = v;
@@ -3195,14 +3239,53 @@ function updateSmoke(dt) {
     sp.material.color.setHex(night ? 0x94a3b8 : 0xe5e7eb);
   }
 }
+// Rubber left on the asphalt by locked or sliding tyres (ring buffer of instanced strips)
+const SKID_N = 700;
+let skidMesh = null, skidIdx = 0, skidLast = null;
+const _skM = new THREE.Matrix4(), _skQ = new THREE.Quaternion(), _skS = new THREE.Vector3(), _skP = new THREE.Vector3(), _skE = new THREE.Euler();
+function laySkid(c, front) {
+  if (!skidMesh) {
+    const geo = new THREE.PlaneGeometry(0.32, 1).rotateX(-Math.PI / 2);
+    skidMesh = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial({ color: 0x111111, transparent: true, opacity: 0.5, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 }), SKID_N);
+    skidMesh.frustumCulled = false;
+    _skM.makeScale(0, 0, 0);
+    for (let i = 0; i < SKID_N; i++) skidMesh.setMatrixAt(i, _skM);
+    scene.add(skidMesh);
+  }
+  if (skidMesh.parent !== scene) scene.add(skidMesh);
+  if (skidLast && Math.hypot(c.wx - skidLast.x, c.wz - skidLast.z) < 0.7) return;
+  const fx = Math.sin(c.heading), fz = Math.cos(c.heading), rx = Math.cos(c.heading), rz = -Math.sin(c.heading);
+  const len = skidLast ? Math.min(3, Math.hypot(c.wx - skidLast.x, c.wz - skidLast.z)) : 1;
+  const ang = skidLast ? Math.atan2(c.wx - skidLast.x, c.wz - skidLast.z) : c.heading;
+  skidLast = { x: c.wx, z: c.wz };
+  const zOff = front ? 1.6 : -1.5;
+  for (const sx of [-0.8, 0.8]) {
+    _skP.set(c.wx + fx * zOff + rx * sx - Math.sin(ang) * len * 0.5, (c.y || 0) + 0.035, c.wz + fz * zOff + rz * sx - Math.cos(ang) * len * 0.5);
+    _skQ.setFromEuler(_skE.set(0, ang, 0));
+    _skS.set(1, 1, len);
+    _skM.compose(_skP, _skQ, _skS);
+    skidMesh.setMatrixAt(skidIdx, _skM);
+    skidIdx = (skidIdx + 1) % SKID_N;
+  }
+  skidMesh.instanceMatrix.needsUpdate = true;
+}
+function clearSkids() {
+  skidLast = null;
+  if (!skidMesh) return;
+  _skM.makeScale(0, 0, 0);
+  for (let i = 0; i < SKID_N; i++) skidMesh.setMatrixAt(i, _skM);
+  skidMesh.instanceMatrix.needsUpdate = true;
+}
+
 function emitCarFx(c, entry, braking, dt) {
   if (!smokePool.length) return;
   const fx = Math.sin(c.heading), fz = Math.cos(c.heading);
   const rx = Math.cos(c.heading), rz = -Math.sin(c.heading);
   const y = c.y || 0;
   const wet = state.theme === 'storm';
-  const lockup = braking && c.speed > 55 && (c.isPlayer ? !state.autopilot : c.brake > 0.9);
-  const slide = c.isPlayer && !state.autopilot && Math.abs(c.steerAngle || 0) > 0.4 && c.speed > 55;
+  const lockup = c.isPlayer ? !!c.lockup && c.speed > 8 : braking && c.speed > 55 && c.brake > 0.9;
+  const slide = c.isPlayer && ((c.slide || 0) > 0.35 || (c.wheelspin || 0) > 0.2) && c.speed > 6;
+  if (c.isPlayer) { if ((lockup || slide) && !wet) laySkid(c, lockup); else skidLast = null; }
   const launch = c.speed > 1 && c.speed < 22 && (c.isPlayer ? input.gas : true) && state.raceTime < 6;
   if (!wet && (lockup || slide || launch)) {
     const rate = launch ? 22 : lockup ? 16 : 9;
@@ -3488,6 +3571,8 @@ function setupRaceGrid() {
   $('hudBest').textContent = '--:--.---';
   state.gridPos = state.player.pos;
   resetRaceEngineer();
+  state.camYaw = null;
+  clearSkids();
   setStrategy('balanced', true);
   syncAllMeshes(0.016);
 }
@@ -3946,6 +4031,233 @@ function buildFinishBanter() {
   $('finishBanter').innerHTML = items.map((it) => `<div class="banter-item" style="border-left-color:${it.color}"><div class="banter-who">${it.who}<span>${it.tag}</span></div><div class="banter-quote">“${it.q}”</div></div>`).join('');
 }
 
+
+/* ===================== VEHICLE DYNAMICS ===================== */
+// Planar bicycle model with Pacejka-style tyres, load transfer, downforce, drag and an 8-speed box.
+const CAR = {
+  m: 798, Iz: 1050, a: 1.95, b: 1.65, h: 0.3, g: 9.81,
+  mu: 2.0, aeroK: 4.0e-4, loadSens: 0.75, aeroFront: 0.44, cd: 0.84,
+  pMax: 640000, pErs: 60000, rw: 0.36,
+  alphaPeak: 0.085, pacC: 1.4,
+  brakeMax: 52000, brakeFront: 0.58,
+  gears: [22, 33, 43.5, 53.5, 62.5, 71.5, 81.5, 93], // m/s at 12,000 rpm
+  redline: 12000, idle: 4200, limiter: 12150
+};
+CAR.L = CAR.a + CAR.b;
+const PAC_B = Math.tan(Math.PI / 2 / CAR.pacC) / CAR.alphaPeak;
+const assists = { abs: true, tc: true, steer: true, brake: false, autoGear: true };
+
+function pacejka(alpha, D, bScale = 1) {
+  return D * Math.sin(CAR.pacC * Math.atan(PAC_B * bScale * alpha));
+}
+// Total lateral acceleration available at speed v (m/s^2): mechanical grip plus downforce
+// Tyres lose a little grip per kilo as load rises (load sensitivity), so downforce helps less than linearly
+function gripAccel(v, mu = CAR.mu) {
+  return mu * CAR.g * Math.pow(1 + CAR.aeroK * v * v, CAR.loadSens);
+}
+function enginePower(rpm) {
+  const x = Math.max(0, Math.min(1, (rpm - 4000) / 7000));
+  return CAR.pMax * (0.42 + 0.58 * Math.sin(x * Math.PI / 2));
+}
+function rpmFor(v, gear) {
+  return Math.max(CAR.idle, (Math.abs(v) / CAR.gears[gear - 1]) * CAR.redline);
+}
+
+function stepCarPhysics(p, dt, c) {
+  const st = p.phys || (p.phys = { v: 0, r: 0, ax: 0, ay: 0, gear: 1, shiftT: 0, thr: 0, brk: 0, slipR: 0, slipF: 0, lockF: 0, spin: 0, limiter: false });
+  // Pedals: keyboard is digital, so ramp it like a foot on a pedal
+  const thrT = c.throttle, brkT = c.brake;
+  st.thr += Math.max(-dt * 10, Math.min(dt * 7, thrT - st.thr));
+  st.brk += Math.max(-dt * 12, Math.min(dt * 9, brkT - st.brk));
+
+  const steps = Math.max(1, Math.ceil(dt / (1 / 240)));
+  const h = dt / steps;
+  st.slipR = 0; st.slipF = 0; st.lockF = 0; st.spin = 0;
+  for (let k = 0; k < steps; k++) {
+    let u = p.speed, v = st.v, r = st.r;
+    const au = Math.abs(u);
+    const mu = CAR.mu * c.grip * c.surface;
+    const down = CAR.m * CAR.g * CAR.aeroK * u * u * c.aero;
+    // Static + aero + longitudinal load transfer per axle
+    const dFz = (CAR.m * st.ax * CAR.h) / CAR.L;
+    const Fzf0 = (CAR.m * CAR.g * CAR.b) / CAR.L, Fzr0 = (CAR.m * CAR.g * CAR.a) / CAR.L;
+    const Fzf = Fzf0 * Math.pow(Math.max(0.1, (Fzf0 + down * CAR.aeroFront - dFz) / Fzf0), CAR.loadSens);
+    const Fzr = Fzr0 * Math.pow(Math.max(0.1, (Fzr0 + down * (1 - CAR.aeroFront) + dFz) / Fzr0), CAR.loadSens);
+
+    // Steering lock: with assist, full lock sits right at the grip limit for this speed
+    const gl = gripAccel(au, CAR.mu * c.grip * c.surface) * c.aeroLat;
+    let maxLock = 0.56 / (1 + Math.pow(au / 26, 1.5));
+    if (assists.steer && au > 6) {
+      // Lock follows the front tyres' flow angle, so full lock holds them at peak slip instead of scrubbing
+      const sd = Math.sign(c.steer) || 1;
+      const flow = Math.atan2(v + CAR.a * r, au);
+      const kin = Math.atan((CAR.L * gl) / (au * au)) + (CAR.alphaPeak / 0.82) * 0.95;
+      const floorK = 0.6 + 0.4 * Math.max(0, Math.min(1, (au - 14) / 14));
+      maxLock = Math.min(0.56, Math.max(kin * floorK, flow * sd + (CAR.alphaPeak / 0.82) * 0.95));
+    }
+    let delta = c.steer * maxLock;
+    if (assists.steer && au > 12) {
+      // Gentle counter-steer when the rear steps out, like the stability assist in console racers
+      const beta = Math.atan2(v, au);
+      delta += Math.max(-0.08, Math.min(0.08, beta * 0.6));
+    }
+
+    // Longitudinal: engine through the rear axle, brakes split front/rear
+    let Fx = 0;
+    const gear = st.gear;
+    const rpm = rpmFor(u, gear);
+    st.limiter = rpm >= CAR.limiter;
+    if (st.shiftT > 0) st.shiftT -= h;
+    if (u >= -0.5 && st.thr > 0 && !st.limiter && st.shiftT <= 0) {
+      const P = enginePower(rpm) + (c.ers ? CAR.pErs : 0);
+      const fGear = (CAR.pMax * 1.05) / CAR.gears[gear - 1];
+      Fx = st.thr * Math.min(fGear * 1.25, P / Math.max(au, 4)) * c.power;
+      // Steering assist trims power while the front tyres are past their peak (power understeer)
+      if ((assists.steer || c.forceAssist) && (st.fsat || 0) > 0.95) Fx *= Math.max(0.3, 1 - ((st.fsat || 0) - 0.95) * 3);
+    } else if (c.reverse) {
+      Fx = -2600;
+    } else if (u > 1) {
+      Fx = -(900 + 260 * (8 - gear)); // engine braking, stronger in low gears
+    }
+    const brakeF = st.brk * CAR.brakeMax;
+    const rearCap = mu * Fzr * 1.04;
+    const frontCap = mu * Fzf;
+    // Grip left for braking/traction once this axle's cornering load is served (friction circle)
+    const leftF = Math.sqrt(Math.max(0, frontCap * frontCap - (st.fyf || 0) ** 2));
+    const leftR = Math.sqrt(Math.max(0, rearCap * rearCap - (st.fyr || 0) ** 2));
+    let FbF = brakeF * CAR.brakeFront, FbR = brakeF * (1 - CAR.brakeFront);
+    if (assists.abs || c.forceAssist) {
+      FbF = Math.min(FbF, Math.max(frontCap * 0.25, leftF * 0.97));
+      FbR = Math.min(FbR, Math.max(rearCap * 0.2, leftR * 0.9));
+    }
+    if (FbF > frontCap) { st.lockF = 1; FbF = frontCap * 0.82; }
+    if (FbR > rearCap) { st.spin = Math.max(st.spin, 0.6); FbR = rearCap * 0.82; }
+    if (au < 0.4) { FbF = 0; FbR = 0; }
+    const dir = Math.sign(u) || 1;
+    let FxR = Fx - FbR * dir;
+    // Traction: rear tyres can only take so much before they spin; TC keeps some grip for cornering
+    if (assists.tc || c.forceAssist) {
+      const lim = Math.max(rearCap * 0.3, leftR * 0.95);
+      if (FxR > lim) FxR = lim;
+    } else if (FxR > rearCap) {
+      st.spin = Math.min(1, (FxR - rearCap) / rearCap + 0.3);
+      FxR = rearCap * 0.85;
+    }
+    // Lateral capacity left after longitudinal use (friction ellipse)
+    const DyR = Math.sqrt(Math.max(0, rearCap * rearCap - FxR * FxR)) * (st.spin > 0 ? 0.55 : 1);
+    const DyF = Math.sqrt(Math.max(0, frontCap * frontCap - FbF * FbF)) * (st.lockF ? 0.35 : 1);
+
+    let Fyf = 0, Fyr = 0;
+    if (au > 2.5) {
+      const af = Math.atan2(v + CAR.a * r, au) - delta * dir;
+      const ar = Math.atan2(v - CAR.b * r, au);
+      // Slightly softer front tyre gives a stable, gently understeering balance
+      Fyf = -pacejka(af, DyF * c.aeroLat, 0.82);
+      Fyr = -pacejka(ar, DyR * c.aeroLat);
+      st.fyf = Fyf; st.fyr = Fyr;
+      st.fsat = Math.abs(af) / (CAR.alphaPeak / 0.82);
+      st.slipF = Math.max(st.slipF, st.fsat);
+      st.slipR = Math.max(st.slipR, Math.abs(ar) / CAR.alphaPeak);
+    }
+    const drag = CAR.cd * c.drag * u * Math.abs(u) + c.roll * u;
+    const FxTot = FxR - FbF * dir - Fyf * Math.sin(delta) - drag;
+    const du = FxTot / CAR.m + v * r;
+    let dv = (Fyf * Math.cos(delta) + Fyr) / CAR.m - u * r;
+    let dr = (CAR.a * Fyf * Math.cos(delta) - CAR.b * Fyr) / CAR.Iz;
+    u += du * h;
+    if (au > 2.5) {
+      v += dv * h;
+      r += dr * h;
+      if (assists.steer || c.forceAssist) {
+        // Stability assist (like ESC): rein in yaw beyond what the grip can sustain, and cap the drift angle
+        const rMax = (gl * 1.12) / Math.max(au, 6);
+        if (Math.abs(r) > rMax) r -= (Math.abs(r) - rMax) * Math.sign(r) * Math.min(1, h * 14);
+        const vMax = au * 0.16;
+        if (Math.abs(v) > vMax) v -= (Math.abs(v) - vMax) * Math.sign(v) * Math.min(1, h * 10);
+      }
+    } else {
+      // Parking-speed kinematics: the car simply follows its front wheels
+      const rk = (u * Math.tan(delta)) / CAR.L;
+      r += (rk - r) * Math.min(1, h * 20);
+      v *= Math.max(0, 1 - h * 8);
+    }
+    if (Math.abs(u) < 0.05 && st.thr < 0.05 && !c.reverse) u = 0;
+    if (c.cap != null && u > c.cap) u += (c.cap - u) * Math.min(1, h * 6);
+    st.ax += ((FxTot / CAR.m) - st.ax) * Math.min(1, h * 12);
+    st.ay = u * r + dv;
+    p.speed = u; st.v = v; st.r = r;
+    p.heading += r * h;
+    const fx = Math.sin(p.heading), fz = Math.cos(p.heading);
+    p.wx += (fx * u + fz * v) * h;
+    p.wz += (fz * u - fx * v) * h;
+  }
+
+  // Gearbox
+  if (assists.autoGear || c.forceAssist) {
+    const rpm = rpmFor(p.speed, st.gear);
+    if (rpm > 11750 && st.gear < 8 && st.shiftT <= 0) { st.gear++; st.shiftT = 0.045; c.onShift && c.onShift(st.gear, true); }
+    else if (st.gear > 1 && rpmFor(p.speed, st.gear - 1) < 10600 && rpm < 7600) { st.gear--; c.onShift && c.onShift(st.gear, false); }
+  }
+  if (p.speed < 1 && st.gear > 2 && (assists.autoGear || c.forceAssist)) st.gear = 1;
+  p.gear = p.speed < -0.5 ? 'R' : st.gear;
+  p.rpm = Math.round(Math.min(CAR.limiter + 80, rpmFor(p.speed, st.gear)) + (st.spin ? 1500 * st.spin : 0) + (st.limiter ? Math.sin(performance.now() * 0.09) * 180 : 0));
+  p.steerAngle = c.steer * 0.42;
+}
+
+const ASSIST_LABEL = { abs: 'ABS', tc: 'TRACTION CONTROL', steer: 'STEERING ASSIST', brake: 'BRAKING ASSIST', autoGear: 'AUTO GEARS' };
+function setAssist(k, on, banner = false) {
+  if (!(k in assists)) return;
+  assists[k] = on;
+  try { localStorage.setItem('apexAssists', JSON.stringify(assists)); } catch (err) { /* ignore */ }
+  syncAssistUi();
+  if (banner && state.phase === 'racing') showBanner(`${ASSIST_LABEL[k]} ${on ? 'ON' : 'OFF'}`, 900);
+}
+function syncAssistUi() {
+  document.querySelectorAll('.assist-opt').forEach((b) => b.classList.toggle('active', !!assists[b.dataset.assist]));
+  const gm = document.getElementById('hudGearMode');
+  if (gm) gm.textContent = assists.autoGear ? 'AUTO' : 'MAN';
+}
+
+// Gamepad: analog steer/throttle/brake, paddles on the bumpers (standard mapping)
+const pad = { prev: {} };
+function pollGamepad() {
+  const gps = navigator.getGamepads ? navigator.getGamepads() : [];
+  let g = null;
+  for (const x of gps) if (x && x.connected) { g = x; break; }
+  if (!g) { if (pad.active) { input.steerAxis = input.gasAxis = input.brakeAxis = null; pad.active = false; } return; }
+  const ax = g.axes[0] || 0;
+  const dz = 0.08;
+  const steer = Math.abs(ax) < dz ? 0 : Math.sign(ax) * ((Math.abs(ax) - dz) / (1 - dz)) ** 1.6;
+  const rt = g.buttons[7] ? g.buttons[7].value : 0, lt = g.buttons[6] ? g.buttons[6].value : 0;
+  const used = Math.abs(steer) > 0 || rt > 0.05 || lt > 0.05;
+  if (used) pad.active = true;
+  if (!pad.active) return;
+  input.steerAxis = -steer;
+  input.gasAxis = rt;
+  input.brakeAxis = lt;
+  const btn = (i) => !!(g.buttons[i] && g.buttons[i].pressed);
+  const edge = (i) => { const now = btn(i), was = pad.prev[i]; pad.prev[i] = now; return now && !was; };
+  input.boost = btn(0) || btn(2);
+  if (edge(5)) { if (assists.autoGear) setAssist('autoGear', false, true); shiftGear(1); }
+  if (edge(4)) { if (assists.autoGear) setAssist('autoGear', false, true); shiftGear(-1); }
+  if (edge(3)) { const seq = ['chase', 'cockpit', 'onboard', 'wing', 'tv', 'heli']; setCamMode(seq[(seq.indexOf(state.camMode) + 1) % seq.length]); }
+  if (edge(9) && state.phase === 'menu') startCountdown();
+  state.lookBack = btn(1);
+}
+
+function shiftGear(dirn) {
+  const p = state.player;
+  if (!p || !p.phys || state.phase !== 'racing') return;
+  const st = p.phys;
+  const g = st.gear + dirn;
+  if (g < 1 || g > 8) return;
+  // Over-rev protection, like a real ECU refusing a money-shift
+  if (dirn < 0 && rpmFor(p.speed, g) > CAR.limiter + 300) { playBeep(220, 0.05, 0.05); return; }
+  st.gear = g;
+  st.shiftT = dirn > 0 ? 0.045 : 0;
+  playBeep(140 + g * 18, 0.045, 0.045);
+}
+
 function stepGame(dt) {
   if (state.bannerTimer > 0) {
     state.bannerTimer -= dt;
@@ -3988,6 +4300,7 @@ function stepGame(dt) {
   const absLat = Math.abs(nearest.latDist);
   const onKerb = absLat > TRACK_HALF_W && absLat <= TRACK_HALF_W + 1.8;
   const offTrack = absLat > TRACK_HALF_W + 1.8;
+  player.onKerb = onKerb;
 
   // Slipstream detection
   let inSlipstream = false;
@@ -4007,7 +4320,7 @@ function stepGame(dt) {
   player.slipstream = inSlipstream;
 
   // ERS / DRS Boost
-  const boosting = input.boost && player.ers > 2 && input.gas && player.speed > 25;
+  const boosting = input.boost && player.ers > 2 && (input.gas || (input.gasAxis || 0) > 0.5 || state.autopilot) && player.speed > 25;
   player.drs = boosting;
   if (boosting) player.ers = Math.max(0, player.ers - dt * 28);
   else player.ers = Math.min(100, player.ers + dt * (input.brake ? 16 : 6.5));
@@ -4017,40 +4330,18 @@ function stepGame(dt) {
   const strat = STRAT[state.strategy] || STRAT.balanced;
   const pitStage = updatePit(player, dt);
   // metres per second: 89 m/s = 320 km/h, DRS/ERS and a tow add the last few km/h like the real cars
-  const maxSpeed = pitStage ? PIT_SPEED : ((offTrack ? 40 : (isWet ? 80 : 88)) * strat.pace + (boosting ? 4.5 : 0) + (inSlipstream ? 2.5 : 0));
-  // F1 traction: ~1.2g off the line, fading with drag towards top speed
-  const accelRate = (boosting ? 13 : 11.5) * (isWet ? 0.8 : 1.0) * strat.accel;
 
   let autoBrake = false;
-  if (state.autopilot) {
-    const want = profileSpeed(player.u + 6 / state.trackLen) * (isWet ? 0.85 : 0.97);
+  if (state.autopilot || assists.brake) {
+    // Braking assist / autopilot: follow the reference speed trace just ahead of the car
+    const ref = Math.min(profileSpeed(player.u), profileSpeed(player.u + (6 + player.speed * 0.25) / state.trackLen));
+    // Leave a margin in slow corners, where the car is steering-lock and front-grip limited
+    const want = ref * (isWet ? 0.85 : 0.97) * (0.86 + 0.14 * Math.min(1, ref / 40));
     autoBrake = player.speed > want + 1.5;
   }
-  if (pitStage === 'stopped') {
-    player.speed = 0;
-  } else if (pitStage && player.speed > PIT_SPEED) {
-    player.speed = Math.max(PIT_SPEED, player.speed - 30 * dt);
-  } else if ((input.gas || (pitStage && state.autopilot)) && !autoBrake) {
-    player.speed += accelRate * Math.max(0.06, 1 - (player.speed / maxSpeed) ** 2) * dt;
-    if (player.speed > maxSpeed) player.speed += (maxSpeed - player.speed) * Math.min(1, dt * 2);
-  } else if (input.brake || autoBrake) {
-    // ~4-5g of braking at speed, less as downforce drops off
-    const decel = (22 + 26 * Math.min(1, player.speed / 80)) * wetGrip;
-    if (player.speed > 0) player.speed = Math.max(0, player.speed - decel * dt);
-    else player.speed = Math.max(-8, player.speed - 6 * dt);
-  } else {
-    // lift-off: aero drag + engine braking
-    player.speed -= (1.5 + 0.0009 * player.speed * player.speed) * dt * Math.sign(player.speed);
-    if (Math.abs(player.speed) < 0.2) player.speed = 0;
-  }
 
-  // Off-track sand drag
-  if (offTrack && player.speed > 35) {
-    player.speed -= 14 * dt;
-  }
-
-  // Responsive speed-sensitive steering (optional autopilot for demo/attract mode)
-  let steerInput = (input.left ? 1 : 0) - (input.right ? 1 : 0);
+  // Steering: keyboard/touch ramps like turning a wheel, gamepad/tilt is analog
+  let steerInput = input.steerAxis != null ? input.steerAxis : (input.left ? input.touchSteerL ?? 1 : 0) - (input.right ? input.touchSteerR ?? 1 : 0);
   if (state.autopilot) {
     const ahead = sampleTrack(nearest.u + (10 + player.speed * 0.35) / state.trackLen);
     const want = Math.atan2(ahead.x - player.wx, ahead.z - player.wz);
@@ -4059,21 +4350,39 @@ function stepGame(dt) {
     while (diff < -Math.PI) diff += Math.PI * 2;
     steerInput = Math.max(-1, Math.min(1, diff * 3));
   }
-  // Ramp digital key/touch steering like a real wheel: progressive turn-in, quicker unwind
   const sIn = player.steerIn || 0;
   const sRate = (Math.abs(steerInput) < Math.abs(sIn) || steerInput * sIn < 0 ? 7 : 4.2) * dt;
-  player.steerIn = state.autopilot ? steerInput : sIn + Math.max(-sRate, Math.min(sRate, steerInput - sIn));
-  steerInput = player.steerIn;
-  player.steerAngle += (steerInput * 0.42 - player.steerAngle) * Math.min(1, dt * 14);
-  updateTyres(player, dt, Math.min(1, Math.abs(player.steerAngle) * Math.min(1, Math.abs(player.speed) / 50) * 2.2), input.brake || autoBrake);
-  // Yaw rate limited by lateral grip (~5g with downforce), so fast corners need a real radius
-  const av = Math.abs(player.speed);
-  const gripLat = (30 + 22 * Math.min(1, av / 70)) * wetGrip;
-  const turnRate = Math.min(1.9, gripLat / Math.max(1, av)) * (player.speed >= 0 ? 1 : -1) * Math.min(1, av / 6);
-  player.heading += steerInput * turnRate * dt;
+  player.steerIn = state.autopilot || input.steerAxis != null ? steerInput : sIn + Math.max(-sRate, Math.min(sRate, steerInput - sIn));
 
-  player.wx += Math.sin(player.heading) * player.speed * dt;
-  player.wz += Math.cos(player.heading) * player.speed * dt;
+  const gas = state.autopilot ? (input.gas || pitStage ? 1 : 0) : (input.gasAxis != null ? input.gasAxis : input.gas ? input.touchGas ?? 1 : 0);
+  const brk = input.brakeAxis != null ? input.brakeAxis : input.brake ? input.touchBrake ?? 1 : 0;
+  const brakeCmd = autoBrake ? 1 : brk;
+  stepCarPhysics(player, dt, {
+    throttle: pitStage === 'stopped' ? 0 : (autoBrake ? 0 : gas),
+    brake: pitStage === 'stopped' ? 1 : brakeCmd,
+    reverse: brk > 0.5 && player.speed < 0.6 && gas < 0.1 && !autoBrake,
+    steer: player.steerIn,
+    ers: boosting,
+    grip: wetGrip,
+    surface: offTrack ? 0.55 : onKerb ? 0.92 : 1,
+    // Dirty air: following closely costs front downforce; the tow cuts drag
+    aero: inSlipstream ? 0.82 : 1,
+    aeroLat: inSlipstream ? 0.93 : 1,
+    drag: (inSlipstream ? 0.78 : 1) * (boosting ? 0.88 : 1),
+    roll: offTrack ? 260 : 18,
+    power: strat.accel * (isWet ? 0.92 : 1),
+    cap: pitStage ? PIT_SPEED : (player.speed > 0 ? 88 * strat.pace + 8 : null),
+    forceAssist: state.autopilot,
+    onShift: (g, up) => { if (up && player.speed > 25) playBeep(140 + g * 18, 0.045, 0.045); }
+  });
+  if (pitStage === 'stopped') { player.speed = 0; player.phys.v = 0; player.phys.r = 0; }
+  const ph = player.phys;
+  player.latG = ph.ay / 9.81;
+  player.lonG = ph.ax / 9.81;
+  player.wheelspin = ph.spin;
+  player.lockup = ph.lockF;
+  player.slide = Math.max(0, Math.min(1, (Math.max(ph.slipR, ph.slipF) - 1.1) / 1.2));
+  updateTyres(player, dt, Math.min(1, Math.abs(player.latG) / 4.5 + player.slide * 0.6), brk > 0.3 || autoBrake);
 
   // Soft outer safety barrier so player never gets lost
   const after = findNearestTrackPoint(player.wx, player.wz, player.hintIdx);
@@ -4083,9 +4392,18 @@ function stepGame(dt) {
   const maxAllowedLat = Math.min(TRACK_HALF_W + 5.4, Math.abs(safeOffset(after.pt, sign * (TRACK_HALF_W + 5.7))) - 0.6);
   if (Math.abs(after.latDist) > maxAllowedLat) {
     const sp = sampleTrack(after.u);
-    player.wx = sp.x + sp.nx * sign * maxAllowedLat;
-    player.wz = sp.z + sp.nz * sign * maxAllowedLat;
-    player.speed *= 0.86;
+    player.wx = sp.x + sp.nx * sign * (maxAllowedLat - 0.25);
+    player.wz = sp.z + sp.nz * sign * (maxAllowedLat - 0.25);
+    // Scrub speed and kill the sideways slide; yaw the car towards the wall line
+    const hitAng = Math.abs(Math.atan2(player.phys ? player.phys.v : 0, Math.max(1, player.speed)));
+    player.speed *= 0.86 - Math.min(0.25, hitAng * 0.5);
+    if (player.phys) { player.phys.v *= 0.2; player.phys.r *= 0.4; }
+    state.wallHits = (state.wallHits || 0) + 1;
+    let dh = Math.atan2(sp.tx, sp.tz) - player.heading;
+    while (dh > Math.PI) dh -= Math.PI * 2;
+    while (dh < -Math.PI) dh += Math.PI * 2;
+    // Glancing hits slide the car along the wall instead of pinning it
+    if (Math.abs(dh) < 1.2) player.heading += dh * (hitAng < 0.5 ? 0.6 : 0.3);
     state.cameraShake = 0.28;
     emitSparks(player.wx, player.wz, 6);
   }
@@ -4123,12 +4441,6 @@ function stepGame(dt) {
 
   const kmh = Math.round(Math.abs(player.speed) * 3.6);
   if (kmh > state.topSpeed) state.topSpeed = kmh;
-  const prevGear = player.gear;
-  player.gear = player.speed < -0.5 ? 'R' : Math.max(1, Math.min(8, Math.floor((kmh - 20) / 40) + 1));
-  if (typeof player.gear === 'number' && typeof prevGear === 'number' && player.gear > prevGear && player.speed > 25) {
-    playBeep(140 + player.gear * 18, 0.045, 0.045);
-  }
-  player.rpm = Math.round(5200 + ((kmh % 42) / 42) * 6200 + (player.gear >= 7 ? 1400 : 0));
 
   // --- 21 AI RIVALS ---
   for (const ai of state.cars) {
@@ -4285,9 +4597,9 @@ function syncAllMeshes(dt) {
     entry.group.position.set(c.wx, c.y + 0.04, c.wz);
     entry.group.rotation.y = c.heading;
     // Suspension: roll into turns, nose-dive under braking, plus the road's own slope
-    const targetRoll = c.isPlayer ? -c.steerAngle * Math.min(1, c.speed / 70) * 0.12 : 0;
+    const targetRoll = c.isPlayer ? -(c.latG || 0) * 0.016 : 0;
     const braking0 = c.isPlayer ? input.brake : c.brake > 0.2;
-    const targetPitch = -slope + (braking0 && c.speed > 20 ? 0.035 : (c.drs ? -0.015 : 0));
+    const targetPitch = -slope + (c.isPlayer ? -(c.lonG || 0) * 0.008 : (braking0 && c.speed > 20 ? 0.03 : 0));
     const k = Math.min(1, dt * 8);
     entry.group.rotation.z += (targetRoll - entry.group.rotation.z) * k;
     entry.group.rotation.x += (targetPitch - entry.group.rotation.x) * k;
@@ -4514,7 +4826,7 @@ function updateCockpitRig(dt) {
     g.arm.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), _rigA.clone().sub(_rigB).normalize());
   }
   // Shift lights: 5 green, 5 red, 5 blue
-  const lit = Math.round(Math.max(0, Math.min(15, ((p.rpm - 5200) / 7400) * 15)));
+  const lit = Math.round(Math.max(0, Math.min(15, ((p.rpm - 8600) / 3300) * 15)));
   const flash = lit >= 15 && Math.floor(performance.now() / 70) % 2 === 0;
   rig.leds.forEach((m, i) => {
     const c = i < 5 ? 0x22c55e : i < 10 ? 0xef4444 : 0x3b82f6;
@@ -4597,12 +4909,16 @@ function updateCamera(dt) {
     const entry = carMeshes.get(p.id);
     entry.group.updateMatrixWorld();
     const m = CAR_MOUNTS[mode];
-    const headX = mode === 'cockpit' ? -(p.steerAngle || 0) * Math.min(1, p.speed / 60) * 0.05 : 0;
-    _camV.set(m.pos[0] + headX + sx * 0.04, m.pos[1] + sy * 0.04, m.pos[2]);
+    // Driver's head is pushed around by g-forces: sideways in corners, forwards under braking
+    const gk = mode === 'cockpit' ? 1 : 0.4;
+    state.headLat = (state.headLat || 0) + ((-(p.latG || 0) * 0.016 * gk) - (state.headLat || 0)) * Math.min(1, dt * 9);
+    state.headLon = (state.headLon || 0) + (((p.lonG || 0) * -0.018 * gk) - (state.headLon || 0)) * Math.min(1, dt * 9);
+    const buzz = Math.sin(performance.now() * 0.06) * 0.0035 * Math.max(0, (Math.abs(p.speed) - 50) / 40);
+    _camV.set(m.pos[0] + state.headLat + sx * 0.04, m.pos[1] + sy * 0.04 + buzz, m.pos[2] - state.headLon);
     entry.group.localToWorld(_camV);
     camera.position.copy(_camV);
     camera.quaternion.copy(entry.group.quaternion);
-    _camQ.setFromEuler(_camE.set(m.pitch, m.yaw + (mode === 'cockpit' ? (p.steerAngle || 0) * 0.12 : 0), 0, 'YXZ'));
+    _camQ.setFromEuler(_camE.set(m.pitch + (state.headLon || 0) * 1.2, m.yaw + (mode === 'cockpit' ? (p.steerAngle || 0) * 0.12 : 0), (state.headLat || 0) * -1.5, 'YXZ'));
     camera.quaternion.multiply(_camQ);
     camSmoothPos.copy(camera.position);
     _camV.set(0, 0, -20).applyQuaternion(camera.quaternion).add(camera.position);
@@ -4626,8 +4942,23 @@ function updateCamera(dt) {
       else camSmoothLook.lerp(_camV, Math.min(1, dt * 9));
     }
   } else if (mode === 'chase') {
-    const cd = state.chaseDist || 14.5, ch = state.chaseHeight || 5.8;
-    const desiredPos = new THREE.Vector3(p.wx - fx * cd + sx, py + ch + sy, p.wz - fz * cd);
+    // Camera yaw rides a spring towards the car's direction of travel, so slides and oversteer are visible
+    const beta = p.phys && Math.abs(p.speed) > 4 ? Math.atan2(p.phys.v, Math.abs(p.speed)) : 0;
+    const travel = p.heading - beta * 0.75;
+    if (state.camYaw == null || state.camCut) { state.camYaw = travel; state.camYawV = 0; state.camCut = false; }
+    let dy = travel - state.camYaw;
+    while (dy > Math.PI) dy -= Math.PI * 2;
+    while (dy < -Math.PI) dy += Math.PI * 2;
+    state.camYawV += (dy * 70 - state.camYawV * 15) * dt;
+    state.camYaw += state.camYawV * dt;
+    const cfx = Math.sin(state.camYaw), cfz = Math.cos(state.camYaw);
+    const lonG = p.lonG || 0, latG = p.latG || 0;
+    const cd = (state.chaseDist || 14.5) + Math.max(-1.2, Math.min(1.6, lonG * 0.55)) + Math.min(1.2, Math.abs(p.speed) / 90);
+    const ch = (state.chaseHeight || 5.8) + Math.max(-0.4, Math.min(0.5, -lonG * 0.15));
+    const side = Math.max(-0.9, Math.min(0.9, latG * 0.18));
+    const highSpeed = Math.max(0, (Math.abs(p.speed) - 60) / 35);
+    const hum = Math.sin(performance.now() * 0.047) * 0.02 * highSpeed;
+    const desiredPos = new THREE.Vector3(p.wx - cfx * cd + cfz * side + sx, py + ch + sy + hum, p.wz - cfz * cd - cfx * side);
     // Keep the chase cam inside the barriers through hairpins
     // (walls sit at halfW + 5.7, pulled in on the inside of tight corners by safeOffset)
     for (const frac of [1, 0.5]) {
@@ -4643,8 +4974,8 @@ function updateCamera(dt) {
       }
     }
     const desiredLook = new THREE.Vector3(p.wx + fx * 14, py + 1.3, p.wz + fz * 14);
-    camSmoothPos.lerp(desiredPos, Math.min(1, dt * 10));
-    camSmoothLook.lerp(desiredLook, Math.min(1, dt * 12));
+    camSmoothPos.lerp(desiredPos, Math.min(1, dt * 14));
+    camSmoothLook.lerp(desiredLook, Math.min(1, dt * 16));
   } else {
     const hh = state.heliHeight || 54;
     const desiredPos = new THREE.Vector3(p.wx - fx * hh * 0.45, py + hh, p.wz - fz * hh * 0.45);
@@ -4817,10 +5148,13 @@ function renderHud() {
   const kmh = Math.round(Math.abs(p.speed) * 3.6);
   $('hudSpeed').textContent = kmh;
   $('hudGear').textContent = p.gear;
+  const gx = Math.max(-1, Math.min(1, (p.latG || 0) / 5)), gy = Math.max(-1, Math.min(1, -(p.lonG || 0) / 5));
+  $('hudGDot').style.transform = `translate(${(gx * 17).toFixed(1)}px, ${(-gy * 17).toFixed(1)}px)`;
+  $('hudG').textContent = Math.hypot(p.latG || 0, p.lonG || 0).toFixed(1) + 'G';
 
   // RPM shift LEDs
   const leds = $('rpmLeds').children;
-  const lit = Math.round(Math.max(0, Math.min(12, ((p.rpm - 5000) / 7600) * 12)));
+  const lit = Math.round(Math.max(0, Math.min(12, ((p.rpm - 8600) / 3300) * 12)));
   for (let i = 0; i < 12; i++) {
     leds[i].className = i < lit ? (i < 5 ? 'g' : i < 9 ? 'r' : 'p') : '';
   }
@@ -4874,6 +5208,8 @@ function resetCarToTrack() {
   p.wz = n.pt.z;
   p.heading = Math.atan2(n.pt.tx, n.pt.tz);
   p.speed = 18;
+  state.camYaw = null;
+  if (p.phys) { p.phys.v = 0; p.phys.r = 0; p.phys.gear = 2; }
   showBanner('TRACK RESET', 900);
 }
 
@@ -4905,6 +5241,9 @@ function bindEvents() {
       showBanner(`WEATHER: ${next.toUpperCase()}`, 1100);
     }
     if (e.code === 'KeyR') resetCarToTrack();
+    if (e.code === 'KeyE' && !e.repeat) { if (assists.autoGear) setAssist('autoGear', false, true); shiftGear(1); }
+    if (e.code === 'KeyQ' && !e.repeat) { if (assists.autoGear) setAssist('autoGear', false, true); shiftGear(-1); }
+    if (e.code === 'KeyG' && !e.repeat) setAssist('autoGear', !assists.autoGear, true);
     if (e.code === 'Digit1' || e.code === 'Numpad1') resolveChoice(1);
     if (e.code === 'Digit2' || e.code === 'Numpad2') resolveChoice(2);
     if (e.code === 'KeyB') state.lookBack = true;
@@ -4922,6 +5261,16 @@ function bindEvents() {
     if (e.code === 'KeyB') state.lookBack = false;
   });
 
+  // Driving assists chips (start menu)
+  document.querySelectorAll('.assist-opt').forEach((b) => {
+    b.addEventListener('click', () => setAssist(b.dataset.assist, !assists[b.dataset.assist]));
+  });
+  try {
+    const saved = JSON.parse(localStorage.getItem('apexAssists') || 'null');
+    if (saved) Object.keys(assists).forEach((k) => { if (typeof saved[k] === 'boolean') assists[k] = saved[k]; });
+  } catch (err) { /* private mode */ }
+  syncAssistUi();
+
   // Mobile Touch pads
   const bindTouch = (id, key) => {
     const el = $(id);
@@ -4932,10 +5281,24 @@ function bindEvents() {
     el.addEventListener('pointercancel', off);
     el.addEventListener('pointerleave', off);
   };
-  bindTouch('touchLeft', 'left');
-  bindTouch('touchRight', 'right');
-  bindTouch('touchGas', 'gas');
-  bindTouch('touchBrake', 'brake');
+  // Analog touch: steering lock grows towards the outer edge of each pad; pedal depth grows towards its top
+  const bindAnalog = (id, fn, release) => {
+    const el = $(id);
+    const set = (e) => {
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      fn(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)));
+    };
+    el.addEventListener('pointerdown', (e) => { el.setPointerCapture && el.setPointerCapture(e.pointerId); set(e); });
+    el.addEventListener('pointermove', (e) => { if (e.buttons || e.pointerType === 'touch') set(e); });
+    const off = (e) => { e.preventDefault(); release(); };
+    el.addEventListener('pointerup', off);
+    el.addEventListener('pointercancel', off);
+  };
+  bindAnalog('touchLeft', (x) => { input.left = true; input.touchSteerL = 0.45 + 0.55 * (1 - x); }, () => { input.left = false; input.touchSteerL = null; });
+  bindAnalog('touchRight', (x) => { input.right = true; input.touchSteerR = 0.45 + 0.55 * x; }, () => { input.right = false; input.touchSteerR = null; });
+  bindAnalog('touchGas', (x, y) => { input.gas = true; input.touchGas = Math.min(1, 0.35 + 0.85 * (1 - y)); }, () => { input.gas = false; input.touchGas = null; });
+  bindAnalog('touchBrake', (x, y) => { input.brake = true; input.touchBrake = Math.min(1, 0.35 + 0.85 * (1 - y)); }, () => { input.brake = false; input.touchBrake = null; });
   bindTouch('touchDrs', 'boost');
 
   // Theme & Camera HUD buttons
@@ -5180,7 +5543,7 @@ function loop(now) {
   lastT = now;
 
   if (state.camMode === 'photo') updateCamera(dt);
-  else stepGame(dt);
+  else { pollGamepad(); stepGame(dt); }
   if (ferrisWheel) ferrisWheel.rotation.z += dt * 0.12;
   const tSec = now / 1000;
   for (const fn of animatedProps) fn(tSec, dt);
@@ -5225,7 +5588,7 @@ async function boot() {
     }
     for (let i = 0; i < (Number.isNaN(startU) ? 120 : 30); i++) stepGame(0.04);
   }
-  if (params.get('debug') === '1') window.__dbg = { scene, state, camera, THREE, input, step: stepGame, profileSpeed };
+  if (params.get('debug') === '1') window.__dbg = { scene, state, camera, THREE, input, step: stepGame, profileSpeed, sampleTrack, assists };
 
   requestAnimationFrame(loop);
 }

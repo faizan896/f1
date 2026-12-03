@@ -114,7 +114,11 @@
       <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
     </div>
     <div class="speed-cluster">
-      <div class="gear-box" id="hudGear">N</div>
+      <div class="gear-wrap">
+        <div class="gear-box" id="hudGear">N</div>
+        <span class="gear-mode" id="hudGearMode">AUTO</span>
+      </div>
+      <div class="g-meter" title="G-force"><i id="hudGDot"></i><span id="hudG">0.0G</span></div>
       <div class="speed-box">
         <span class="speed-num" id="hudSpeed">0</span>
         <span class="speed-unit">KM/H</span>
@@ -131,7 +135,7 @@
       <div class="ers-track"><div class="tyre-fill" id="hudTyreFill"></div></div>
       <span class="ers-pct" id="hudTyrePct">100%</span>
     </div>
-    <div class="controls-hint">W/↑ GAS · S/↓ BRK · A/D STEER · SPACE BOOST · 1/2 RADIO · C CAM · B LOOK BACK · P PHOTO · T WEATHER</div>
+    <div class="controls-hint">W/↑ GAS · S/↓ BRK · A/D STEER · Q/E SHIFT · SPACE BOOST · 1/2 RADIO · C CAM · B LOOK BACK · P PHOTO · T WEATHER</div>
   </div>
 
   <!-- MOBILE TOUCH CONTROLS (shown on touch/narrow viewports) -->
@@ -208,8 +212,17 @@
         <button class="mode-opt" data-theme="storm">STORM</button>
       </div>
 
+      <div class="picker-label">DRIVING ASSISTS</div>
+      <div class="mode-row mode-row-5" id="assistRow">
+        <button class="mode-opt assist-opt active" data-assist="abs">ABS</button>
+        <button class="mode-opt assist-opt active" data-assist="tc">TRACTION</button>
+        <button class="mode-opt assist-opt active" data-assist="steer">STEERING</button>
+        <button class="mode-opt assist-opt" data-assist="brake">BRAKING</button>
+        <button class="mode-opt assist-opt active" data-assist="autoGear">AUTO GEARS</button>
+      </div>
+
       <button class="cta-race" id="btnStartRace">START 3-LAP GRAND PRIX</button>
-      <div class="modal-keys">WASD / Arrow Keys to drive · Space for DRS/ERS Boost · Touch ready<br>Track data: OpenF1 · Buildings &amp; streets: © OpenStreetMap contributors (ODbL)</div>
+      <div class="modal-keys">WASD / Arrows drive · Space DRS/ERS · Q/E paddles · G auto gears · Gamepad &amp; touch ready<br>Track data: OpenF1 · Buildings &amp; streets: © OpenStreetMap contributors (ODbL)</div>
     </div>
   </div>
 
