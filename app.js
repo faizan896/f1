@@ -349,6 +349,11 @@ function profileSpeed(u) {
   return v[i0] + (v[(i0 + 1) % n] - v[i0]) * (f - Math.floor(f));
 }
 
+function catmull(p0, p1, p2, p3, t) {
+  const t2 = t * t, t3 = t2 * t;
+  return 0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (3 * p1 - p0 - 3 * p2 + p3) * t3);
+}
+
 function sampleTrack(u) {
   const pts = state.trackPts;
   const n = pts.length;
@@ -358,13 +363,14 @@ function sampleTrack(u) {
   const i1 = (i0 + 1) % n;
   const f = idx - Math.floor(idx);
   const a = pts[i0], b = pts[i1];
+  const a0 = pts[(i0 - 1 + n) % n], b1 = pts[(i1 + 1) % n];
   const tx = a.tx + (b.tx - a.tx) * f;
   const tz = a.tz + (b.tz - a.tz) * f;
   const tl = Math.hypot(tx, tz) || 1;
   return {
-    x: a.x + (b.x - a.x) * f,
-    y: (a.y || 0) + ((b.y || 0) - (a.y || 0)) * f,
-    z: a.z + (b.z - a.z) * f,
+    x: catmull(a0.x, a.x, b.x, b1.x, f),
+    y: catmull(a0.y || 0, a.y || 0, b.y || 0, b1.y || 0, f),
+    z: catmull(a0.z, a.z, b.z, b1.z, f),
     tx: tx / tl,
     tz: tz / tl,
     nx: -tz / tl,
@@ -401,10 +407,16 @@ function findNearestTrackPoint(wx, wz, hintIdx = -1) {
     }
   }
   const p = pts[bestIdx];
-  const dx = wx - p.x;
-  const dz = wz - p.z;
-  const latDist = dx * p.nx + dz * p.nz;
-  return { idx: bestIdx, u: bestIdx / n, latDist, pt: p };
+  // Project onto the neighbouring segment so progress and height are continuous, not 4 m steps
+  const q = pts[(bestIdx + 1) % n], o = pts[(bestIdx - 1 + n) % n];
+  const along = (wx - p.x) * p.tx + (wz - p.z) * p.tz;
+  let f;
+  if (along >= 0) f = Math.min(1, along / (Math.hypot(q.x - p.x, q.z - p.z) || 1));
+  else f = -Math.min(1, -along / (Math.hypot(p.x - o.x, p.z - o.z) || 1));
+  const u = (((bestIdx + f) / n) % 1 + 1) % 1;
+  const s = sampleTrack(u);
+  const latDist = (wx - s.x) * s.nx + (wz - s.z) * s.nz;
+  return { idx: bestIdx, u, latDist, pt: p, y: s.y };
 }
 
 /* ===================== 2. PROCEDURAL TEXTURES ===================== */
@@ -4047,6 +4059,11 @@ function stepGame(dt) {
     while (diff < -Math.PI) diff += Math.PI * 2;
     steerInput = Math.max(-1, Math.min(1, diff * 3));
   }
+  // Ramp digital key/touch steering like a real wheel: progressive turn-in, quicker unwind
+  const sIn = player.steerIn || 0;
+  const sRate = (Math.abs(steerInput) < Math.abs(sIn) || steerInput * sIn < 0 ? 7 : 4.2) * dt;
+  player.steerIn = state.autopilot ? steerInput : sIn + Math.max(-sRate, Math.min(sRate, steerInput - sIn));
+  steerInput = player.steerIn;
   player.steerAngle += (steerInput * 0.42 - player.steerAngle) * Math.min(1, dt * 14);
   updateTyres(player, dt, Math.min(1, Math.abs(player.steerAngle) * Math.min(1, Math.abs(player.speed) / 50) * 2.2), input.brake || autoBrake);
   // Yaw rate limited by lateral grip (~5g with downforce), so fast corners need a real radius
@@ -4065,8 +4082,9 @@ function stepGame(dt) {
   // Walls on the inside of tight corners are pulled in by safeOffset, so collide with those too
   const maxAllowedLat = Math.min(TRACK_HALF_W + 5.4, Math.abs(safeOffset(after.pt, sign * (TRACK_HALF_W + 5.7))) - 0.6);
   if (Math.abs(after.latDist) > maxAllowedLat) {
-    player.wx = after.pt.x + after.pt.nx * sign * maxAllowedLat;
-    player.wz = after.pt.z + after.pt.nz * sign * maxAllowedLat;
+    const sp = sampleTrack(after.u);
+    player.wx = sp.x + sp.nx * sign * maxAllowedLat;
+    player.wz = sp.z + sp.nz * sign * maxAllowedLat;
     player.speed *= 0.86;
     state.cameraShake = 0.28;
     emitSparks(player.wx, player.wz, 6);
@@ -4140,15 +4158,21 @@ function stepGame(dt) {
 
     ai.laneTimer -= dt;
     if (ai.laneTimer <= 0) {
-      ai.laneTimer = 2 + Math.random() * 3.5;
-      ai.laneTarget = (Math.random() - 0.5) * (TRACK_HALF_W * 1.25);
+      ai.laneTimer = 4 + Math.random() * 5;
+      ai.laneTarget = (Math.random() - 0.5) * (TRACK_HALF_W * 1.1);
     }
-    ai.laneOffset += (ai.laneTarget - ai.laneOffset) * Math.min(1, dt * 1.5);
+    // Rate-limited lateral move (max ~1.6 m/s), and the car yaws in the direction it is drifting
+    const prevLane = ai.laneOffset;
+    const want = (ai.laneTarget - ai.laneOffset) * Math.min(1, dt * 1.2);
+    const maxStep = 1.6 * dt;
+    ai.laneOffset += Math.max(-maxStep, Math.min(maxStep, want));
+    const latV = (ai.laneOffset - prevLane) / Math.max(1e-4, dt);
 
     const np = sampleTrack(ai.u);
     ai.wx = np.x + np.nx * ai.laneOffset;
     ai.wz = np.z + np.nz * ai.laneOffset;
-    ai.heading = Math.atan2(np.tx, np.tz);
+    const yawOff = Math.atan2(latV, Math.max(8, ai.speed));
+    ai.heading = Math.atan2(np.tx, np.tz) - yawOff;
 
     // Soft player-to-AI collision
     const dx = player.wx - ai.wx;
@@ -4254,16 +4278,19 @@ function syncAllMeshes(dt) {
   for (const c of state.cars) {
     const entry = carMeshes.get(c.id);
     if (!entry) continue;
-    c.y = sampleTrack(c.u).y;
+    const yNow = sampleTrack(c.u).y;
+    c.y = c.y == null ? yNow : c.y + (yNow - c.y) * Math.min(1, dt * 20);
+    const dU = 2.5 / state.trackLen;
+    const slope = Math.atan2(sampleTrack(c.u + dU).y - sampleTrack(c.u - dU).y, 5);
     entry.group.position.set(c.wx, c.y + 0.04, c.wz);
     entry.group.rotation.y = c.heading;
-    if (c.isPlayer) {
-      // Dynamic suspension body roll into turns & nose-dive under braking
-      const targetRoll = -c.steerAngle * Math.min(1, c.speed / 70) * 0.16;
-      const targetPitch = input.brake ? 0.055 : (c.drs ? -0.025 : 0);
-      entry.group.rotation.z += (targetRoll - entry.group.rotation.z) * Math.min(1, dt * 10);
-      entry.group.rotation.x += (targetPitch - entry.group.rotation.x) * Math.min(1, dt * 10);
-    }
+    // Suspension: roll into turns, nose-dive under braking, plus the road's own slope
+    const targetRoll = c.isPlayer ? -c.steerAngle * Math.min(1, c.speed / 70) * 0.12 : 0;
+    const braking0 = c.isPlayer ? input.brake : c.brake > 0.2;
+    const targetPitch = -slope + (braking0 && c.speed > 20 ? 0.035 : (c.drs ? -0.015 : 0));
+    const k = Math.min(1, dt * 8);
+    entry.group.rotation.z += (targetRoll - entry.group.rotation.z) * k;
+    entry.group.rotation.x += (targetPitch - entry.group.rotation.x) * k;
 
     const spin = (c.speed / 18) * dt;
     for (const w of entry.wheels) w.rotation.x += spin;
@@ -4544,8 +4571,9 @@ function updateCamera(dt) {
   const fz = Math.cos(p.heading);
 
   state.cameraShake = Math.max(0, state.cameraShake - dt * 1.4);
-  const sx = (Math.random() - 0.5) * state.cameraShake * 1.1;
-  const sy = (Math.random() - 0.5) * state.cameraShake * 0.7;
+  const tS = performance.now() / 1000;
+  const sx = (Math.sin(tS * 37) + Math.sin(tS * 23.7)) * 0.25 * state.cameraShake * 1.1;
+  const sy = (Math.sin(tS * 41.3) + Math.sin(tS * 29.1)) * 0.25 * state.cameraShake * 0.7;
 
   // Dynamic speed FOV punch
   // Portrait phones see much less horizontally, so widen the vertical FOV to compensate
