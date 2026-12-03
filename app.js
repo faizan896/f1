@@ -164,6 +164,7 @@ function buildTrackSpline(rawPts, cfg = CIRCUITS.lusail) {
   const k = RAW_TO_UNITS * (cfg.scaleMul || 1);
   const angle = -0.32;
   const ca = Math.cos(angle), sa = Math.sin(angle);
+  state.rawXform = { cx, cy, k, ca, sa };
 
   const ctrl = rawPts.map(([x, y]) => {
     const nx = (x - cx) * k;
@@ -294,6 +295,13 @@ function resampleClosed(ctrl, step) {
     acc += L;
   }
   return out;
+}
+
+// OpenF1 decimetre frame -> world metres (same transform as the track)
+function rawToWorld(x, y) {
+  const { cx, cy, k, ca, sa } = state.rawXform;
+  const nx = (x - cx) * k, ny = -(y - cy) * k;
+  return { x: nx * ca - ny * sa, z: nx * sa + ny * ca };
 }
 
 // Uniform grid over the centre-line so "is this spot clear of the track" queries stay fast at 1:1 scale
@@ -698,6 +706,11 @@ async function loadCircuit(slug) {
   state.circuit = slug;
   TRACK_HALF_W = cfg.halfW;
   state.trackPts = buildTrackSpline(data.track, cfg);
+  state.osm = null;
+  try {
+    const r = await fetch(`./data/${slug}-buildings.json`);
+    if (r.ok) state.osm = prepareOsm(await r.json());
+  } catch (e) { state.osm = null; }
 
   worldGroundToon.material.map = makeGroundTexture(cfg.biome);
   worldGroundToon.material.needsUpdate = true;
@@ -1354,8 +1367,12 @@ function terrainHeight(x, z, biome, d = trackDistance(x, z)) {
   let sector = 1;
   if (st.sector) {
     const a = Math.atan2(z - cz, x - cx);
-    const [a0, a1] = st.sector.map((v) => v * Math.PI);
-    const inside = a > a0 && a < a1 ? Math.min(a - a0, a1 - a) : -Math.min(Math.abs(a - a0), Math.abs(a - a1));
+    // Mountains rise on the real landward side (north for Monaco) when map data gives us north
+    const centre = state.osm ? state.osm.northAngle : (st.sector[0] + st.sector[1]) * Math.PI / 2;
+    const half = (st.sector[1] - st.sector[0]) * Math.PI / 2;
+    let da = a - centre;
+    da = Math.atan2(Math.sin(da), Math.cos(da));
+    const inside = half - Math.abs(da);
     sector = Math.min(1, Math.max(-0.4, inside * 2.2 + 0.25));
   }
   const far = Math.min(1, Math.max(0, (d - 520) / 400));
@@ -1405,13 +1422,15 @@ function buildTerrain(biome) {
     if (d < TRACK_HALF_W + st.flat + 30) continue;
     const h = terrainHeight(x, z, biome, d);
     if (h < st.amp * 0.12) continue;
+    if (isInsideBuilding(x, z, 6)) continue;
     items.push({ x, z, h, r: rnd(), k: Math.min(1, h / st.amp) });
   }
   if (biome === 'desert') return;
   if (biome === 'harbor') {
     const villaMat = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap });
     const roofMat = new THREE.MeshToonMaterial({ color: 0xc2410c, gradientMap: toonGradientMap });
-    const villas = items.filter((it) => it.k < 0.55).slice(0, 360);
+    // With real map data the slopes already carry the real city, so only add villas past it
+    const villas = items.filter((it) => it.k < 0.55 && (!state.osm || trackDistance(it.x, it.z) > 700)).slice(0, 360);
     const pal = [0xfde2c8, 0xfff1e6, 0xf6e7b4, 0xfcd5ce, 0xe8d5c4];
     const vm = addInstanced(new THREE.BoxGeometry(1, 1, 1), villaMat, villas, (dm, it) => {
       const w = 5 + it.r * 6;
@@ -1633,6 +1652,241 @@ function buildTrackSurfaceDetail(cfg) {
 /* ===================== 4D. DETAILED SCENERY KIT (facades, layered trees, crowds, life) ===================== */
 const FACADE_TILE_W = 16;   // world units covered by one facade texture tile (4 window bays)
 const FACADE_TILE_H = 12.8; // 4 floors of 3.2 units
+
+// ---------- Real buildings from OpenStreetMap (tools/osm_buildings.py), drawn in the toon style ----------
+const OSM_LOW = new Set(['garage', 'garages', 'shed', 'carport', 'roof', 'hut', 'kiosk', 'toilets', 'service', 'transformer_tower', 'container', 'cabin']);
+const OSM_PLAIN = new Set([...OSM_LOW, 'industrial', 'warehouse', 'hangar', 'grandstand', 'stadium', 'construction', 'parking', 'storage_tank']);
+const OSM_GRID = 32;
+
+function prepareOsm(json) {
+  const { cx, cy, k, ca, sa } = state.rawXform;
+  const [nx, ny] = json.north || [0, 1];
+  const northAngle = Math.atan2(nx * sa - ny * ca, nx * ca + ny * sa);
+  const toW = (pp) => pp.map(([x, y]) => rawToWorld(x, y));
+  const clear = TRACK_HALF_W + 7.5;
+  const buildings = [];
+  for (const b of json.buildings || []) {
+    const poly = toW(b.p);
+    let ok = true, minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity, A = 0, gx = 0, gz = 0;
+    for (let i = 0; i < poly.length && ok; i++) {
+      const a = poly[i], c = poly[(i + 1) % poly.length];
+      const L = Math.hypot(c.x - a.x, c.z - a.z);
+      for (let s = 0; s < L; s += 3) {
+        const f = s / L;
+        if (!isClearOfTrack(a.x + (c.x - a.x) * f, a.z + (c.z - a.z) * f, clear)) { ok = false; break; }
+      }
+      minX = Math.min(minX, a.x); maxX = Math.max(maxX, a.x); minZ = Math.min(minZ, a.z); maxZ = Math.max(maxZ, a.z);
+      A += a.x * c.z - c.x * a.z;
+      gx += a.x; gz += a.z;
+    }
+    if (!ok) continue;
+    // A building straddling the track (no vertex near it) still has the centre-line inside it
+    const mid = state.trackPts.find((p) => p.x > minX && p.x < maxX && p.z > minZ && p.z < maxZ && pointInPoly(p.x, p.z, poly));
+    if (mid) continue;
+    buildings.push({ ...b, poly, A: A / 2, bb: [minX, maxX, minZ, maxZ], c: [gx / poly.length, gz / poly.length], col: b.c });
+  }
+  const grid = new Map();
+  buildings.forEach((b, i) => {
+    for (let ix = Math.floor(b.bb[0] / OSM_GRID); ix <= Math.floor(b.bb[1] / OSM_GRID); ix++) {
+      for (let iz = Math.floor(b.bb[2] / OSM_GRID); iz <= Math.floor(b.bb[3] / OSM_GRID); iz++) {
+        const key = ix + ',' + iz;
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(i);
+      }
+    }
+  });
+  return {
+    northAngle,
+    buildings,
+    grid,
+    roads: (json.roads || []).map((r) => ({ w: r.w, pts: toW(r.p) })),
+    areas: (json.areas || []).map((a) => ({ k: a.k, pts: toW(a.p) }))
+  };
+}
+
+function pointInPoly(x, z, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.z > z) !== (b.z > z) && x < ((b.x - a.x) * (z - a.z)) / (b.z - a.z) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+function isInsideBuilding(x, z, pad = 0) {
+  const o = state.osm;
+  if (!o) return false;
+  const r = Math.ceil(pad / OSM_GRID);
+  const gx = Math.floor(x / OSM_GRID), gz = Math.floor(z / OSM_GRID);
+  for (let ix = gx - r; ix <= gx + r; ix++) {
+    for (let iz = gz - r; iz <= gz + r; iz++) {
+      for (const i of o.grid.get(ix + ',' + iz) || []) {
+        const b = o.buildings[i];
+        if (x < b.bb[0] - pad || x > b.bb[1] + pad || z < b.bb[2] - pad || z > b.bb[3] + pad) continue;
+        if (pointInPoly(x, z, b.poly)) return true;
+        if (pad > 0) {
+          for (let k = 0; k < b.poly.length; k++) {
+            const p = b.poly[k], q = b.poly[(k + 1) % b.poly.length];
+            const dx = q.x - p.x, dz = q.z - p.z;
+            const t = Math.max(0, Math.min(1, ((x - p.x) * dx + (z - p.z) * dz) / (dx * dx + dz * dz || 1)));
+            if (Math.hypot(p.x + dx * t - x, p.z + dz * t - z) < pad) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function osmHeight(b, biome, rnd) {
+  if (b.h) return b.h;
+  const t = b.t;
+  const area = Math.abs(b.A);
+  if (OSM_LOW.has(t)) return 3.2 + rnd * 1.5;
+  if (t === 'grandstand') return 11 + rnd * 4;
+  if (['industrial', 'warehouse', 'hangar', 'storage_tank'].includes(t)) return 7 + rnd * 5;
+  if (['church', 'cathedral', 'chapel'].includes(t)) return 16 + rnd * 10;
+  if (['house', 'detached', 'semidetached_house', 'villa', 'bungalow', 'terrace', 'farm'].includes(t)) return 6.5 + rnd * 3.5;
+  if (biome === 'harbor') {
+    // Monte-Carlo is packed with mid- and high-rise blocks
+    if (area < 120) return 9 + rnd * 7;
+    return 3.2 * Math.round(5 + rnd * rnd * 11) + 1;
+  }
+  if (['apartments', 'hotel', 'office', 'commercial', 'retail', 'residential'].includes(t)) return 3.2 * Math.round(3 + rnd * 4) + 1;
+  return area > 600 ? 8 + rnd * 6 : 4.5 + rnd * 4;
+}
+
+function buildOsmCity(biome) {
+  const o = state.osm;
+  if (!o || !o.buildings.length) return;
+  const style = biome === 'harbor' || biome === 'forest' ? 'riviera' : 'modern';
+  const { map, emissiveMap } = makeFacadeTextures(style);
+  const wallMat = new THREE.MeshToonMaterial({
+    map, emissiveMap, emissive: 0xffffff, emissiveIntensity: 0, gradientMap: toonGradientMap, vertexColors: true, side: THREE.DoubleSide
+  });
+  nightEmissiveMats.push(wallMat);
+  const roofMat = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: toonGradientMap, side: THREE.DoubleSide });
+  nightDimMats.push(roofMat);
+  const palettes = {
+    harbor: [0xfde2c8, 0xfcd5ce, 0xf6e7b4, 0xe8d5c4, 0xfff1e6, 0xf2c6a0, 0xd9e7f5, 0xfecaca, 0xf5f5f4],
+    forest: [0xf4e1c1, 0xe9c79b, 0xf8efe0, 0xe7b98a, 0xd6c3a5, 0xfde68a],
+    desert: [0xf5f0e6, 0xe7dcc8, 0xd6c7a8, 0xffffff, 0xcbd5e1],
+    park: [0xf8fafc, 0xe2e8f0, 0xe7e5e4, 0xdbeafe, 0xfef3c7]
+  };
+  const pal = palettes[biome] || palettes.park;
+  const roofPal = biome === 'harbor' ? [0xc2410c, 0x9a3412, 0xa8a29e, 0x78716c] : [0x78716c, 0x57534e, 0xa8a29e, 0x64748b];
+  const W = { pos: [], nor: [], uv: [], col: [] };
+  const R = { pos: [], nor: [], col: [] };
+  const col = new THREE.Color(), rc = new THREE.Color();
+  const hasTerrain = !!TERRAIN_STYLE[biome];
+  o.buildings.forEach((b, bi) => {
+    const rnd = hash2(b.c[0] * 0.37 + bi, b.c[1] * 0.29);
+    const h = osmHeight(b, biome, rnd);
+    let ground = 0;
+    if (hasTerrain) {
+      ground = Infinity;
+      for (const p of b.poly) ground = Math.min(ground, terrainHeight(p.x, p.z, biome));
+      ground = Math.max(-0.3, ground);
+    }
+    const y0 = ground - 1 + (b.m || (b.t === 'roof' ? Math.max(0, h - 0.6) : 0)) + (b.m || b.t === 'roof' ? 1 : 0);
+    const y1 = ground + h;
+    col.setHex(pal[Math.floor(rnd * 977) % pal.length]);
+    if (b.col) { try { col.setStyle(b.col); col.lerp(new THREE.Color(0xffffff), 0.35); } catch (e) { /* keep palette */ } }
+    if (b.n && /casino/i.test(b.n)) col.setHex(0xfde68a);
+    rc.setHex(b.rc ? 0x9a3412 : roofPal[Math.floor(rnd * 613) % roofPal.length]);
+    if (b.rc) { try { rc.setStyle(b.rc); } catch (e) { /* keep palette */ } }
+    if (b.t === 'grandstand') { col.setHex(0x475569); rc.setHex(0x1d4ed8); }
+    const plain = OSM_PLAIN.has(b.t) || h < 4.5;
+    const sgn = b.A >= 0 ? 1 : -1;
+    const poly = b.poly;
+    let u = 0;
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i], c = poly[(i + 1) % poly.length];
+      const L = Math.hypot(c.x - a.x, c.z - a.z);
+      if (L < 0.05) continue;
+      const nx = ((c.z - a.z) / L) * sgn, nz = (-(c.x - a.x) / L) * sgn;
+      const u0 = u / FACADE_TILE_W, u1 = (u + L) / FACADE_TILE_W;
+      const v0 = 0, v1 = (y1 - y0) / FACADE_TILE_H;
+      const quad = [[a, y0, u0, v0], [c, y0, u1, v0], [c, y1, u1, v1], [a, y0, u0, v0], [c, y1, u1, v1], [a, y1, u0, v1]];
+      for (const [p, y, uu, vv] of quad) {
+        W.pos.push(p.x, y, p.z);
+        W.nor.push(nx, 0, nz);
+        if (plain) W.uv.push(0.01, 0.02); else W.uv.push(uu, vv);
+        W.col.push(col.r, col.g, col.b);
+      }
+      u += L;
+    }
+    const contour = poly.map((p) => new THREE.Vector2(p.x, p.z));
+    let tris;
+    try { tris = THREE.ShapeUtils.triangulateShape(contour, []); } catch (e) { tris = []; }
+    for (const [i0, i1, i2] of tris) {
+      const a = poly[i0], c = poly[i1], d = poly[i2];
+      const up = (c.z - a.z) * (d.x - a.x) - (c.x - a.x) * (d.z - a.z) > 0;
+      for (const p of up ? [a, c, d] : [a, d, c]) {
+        R.pos.push(p.x, y1, p.z);
+        R.nor.push(0, 1, 0);
+        R.col.push(rc.r, rc.g, rc.b);
+      }
+    }
+  });
+  const mk = (D, mat, withUv) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(D.pos, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(D.nor, 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(D.col, 3));
+    if (withUv) g.setAttribute('uv', new THREE.Float32BufferAttribute(D.uv, 2));
+    const m = new THREE.Mesh(g, mat);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    worldGroup.add(m);
+    return m;
+  };
+  mk(W, wallMat, true);
+  mk(R, roofMat, false);
+}
+
+// Paint the real street plan, parks and building plots into a land mask canvas
+function paintOsmLand(colCtx, alphaCtx, k, x0, z0, landCol) {
+  const o = state.osm;
+  if (!o) return;
+  const path = (ctx, pts, close) => {
+    ctx.beginPath();
+    pts.forEach((p, i) => { const px = (p.x - x0) * k, py = (p.z - z0) * k; if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py); });
+    if (close) ctx.closePath();
+  };
+  for (const ctx of [colCtx, alphaCtx]) {
+    ctx.lineJoin = ctx.lineCap = 'round';
+    const isA = ctx === alphaCtx;
+    for (const b of o.buildings) {
+      path(ctx, b.poly, true);
+      ctx.fillStyle = isA ? '#fff' : landCol;
+      ctx.strokeStyle = ctx.fillStyle;
+      ctx.lineWidth = 22 * k;
+      ctx.fill(); ctx.stroke();
+    }
+    for (const a of o.areas) {
+      if (a.k === 'water') continue;
+      path(ctx, a.pts, true);
+      ctx.fillStyle = isA ? '#fff' : a.k === 'park' ? '#8fae5a' : '#cbc3b5';
+      ctx.fill();
+    }
+    for (const r of o.roads) {
+      path(ctx, r.pts, false);
+      ctx.strokeStyle = isA ? '#fff' : '#e7e5e4';
+      ctx.lineWidth = (r.w + (isA ? 8 : 3)) * k;
+      ctx.stroke();
+    }
+    if (!isA) {
+      for (const r of o.roads) {
+        if (r.w < 5) continue;
+        path(ctx, r.pts, false);
+        ctx.strokeStyle = '#6b7280';
+        ctx.lineWidth = r.w * k;
+        ctx.stroke();
+      }
+    }
+  }
+}
 
 function seededRand(seed) {
   let s = Math.max(1, Math.floor(seed * 2147483646) % 2147483647);
@@ -2045,10 +2299,10 @@ function buildTvHelicopter() {
 // City land drawn as a fat stroke of the circuit, so the harbour shows wherever the city ends
 function buildLandMask(halfWidth, landCol, edgeCol) {
   const b = state.minimapBounds;
-  const pad = halfWidth + 20;
+  const pad = state.osm ? 720 : halfWidth + 20;
   const x0 = b.bx0 - pad, z0 = b.bz0 - pad;
   const W = b.bx1 - b.bx0 + pad * 2, H = b.bz1 - b.bz0 + pad * 2;
-  const S = 2048;
+  const S = state.osm ? 4096 : 2048;
   const k = S / Math.max(W, H);
   const mk = () => { const c = document.createElement('canvas'); c.width = c.height = S; return c; };
   const colC = mk(), alphaC = mk();
@@ -2071,6 +2325,9 @@ function buildLandMask(halfWidth, landCol, edgeCol) {
   ac.fillStyle = '#000';
   ac.fillRect(0, 0, S, S);
   stroke(ac, halfWidth * 2 + 6, '#fff');
+  paintOsmLand(cc, ac, k, x0, z0, landCol);
+  stroke(cc, halfWidth * 2 + 6, edgeCol);
+  stroke(cc, halfWidth * 2, landCol);
   const map = new THREE.CanvasTexture(colC);
   map.colorSpace = THREE.SRGBColorSpace;
   const alphaMap = new THREE.CanvasTexture(alphaC);
@@ -2207,6 +2464,7 @@ function scatterNearTrack(count, minClear, maxDist, seed = 1) {
     const wx = p.x + p.nx * side * dist;
     const wz = p.z + p.nz * side * dist;
     if (!isClearOfTrack(wx, wz, minClear)) continue;
+    if (isInsideBuilding(wx, wz, 3)) continue;
     out.push({ x: wx, z: wz, r: rand() });
   }
   return out;
@@ -2323,7 +2581,7 @@ function buildBiome(biome) {
 
     // Pastel Monte-Carlo apartment blocks: shuttered windows, balconies, terracotta roofs
     const pastel = [0xfde2c8, 0xfcd5ce, 0xf6e7b4, 0xe8d5c4, 0xfff1e6, 0xf2c6a0, 0xd9e7f5, 0xfecaca];
-    const blocks = scatterNearTrack(190, TRACK_HALF_W + 13, TRACK_HALF_W + 54, 11).map((it) => {
+    const blocks = (state.osm ? [] : scatterNearTrack(190, TRACK_HALF_W + 13, TRACK_HALF_W + 54, 11)).map((it) => {
       const tp = findNearestTrackPoint(it.x, it.z, -1).pt;
       return { ...it, rot: Math.atan2(tp.tx, tp.tz) }; // facades line up with the street
     });
@@ -2414,7 +2672,7 @@ function buildBiome(biome) {
 
     // Casino de Monte-Carlo near Casino Square
     const cp = sampleTrack(0.215);
-    for (const side of [-1, 1]) {
+    for (const side of state.osm ? [] : [-1, 1]) {
       const wx = cp.x + cp.nx * side * (TRACK_HALF_W + 22), wz = cp.z + cp.nz * side * (TRACK_HALF_W + 22);
       if (!isClearOfTrack(wx, wz, TRACK_HALF_W + 14)) continue;
       const casino = new THREE.Group();
@@ -2586,6 +2844,7 @@ function buildBiome(biome) {
 
   }
 
+  buildOsmCity(biome);
   buildTerrain(biome);
   buildHorizon(biome);
 }
