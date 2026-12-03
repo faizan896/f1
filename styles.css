@@ -1019,3 +1019,20 @@ body[data-theme="sunset"] .radio-opt:hover { background: #0b0f19; color: #fff; }
 .delta-val.behind { color: #dc2626; }
 .delta-chip { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 20; display: flex; align-items: center; gap: 10px; padding: 6px 14px; border-radius: 4px; background: var(--surface); border: 1px solid var(--line); backdrop-filter: blur(10px); pointer-events: none; }
 @media (max-width: 820px) { .delta-chip { top: 76px; left: 20px; transform: none; } }
+
+/* Cinematic trailer mode (?cine=1) */
+body.cine > *:not(#gameViewport):not(#cineOverlay):not(script) { display: none !important; }
+body.cine #overlayCanvas { display: none !important; }
+#cineOverlay { position: fixed; inset: 0; z-index: 999; pointer-events: none; font-family: 'Chakra Petch', 'Inter', system-ui, sans-serif; color: #fff; }
+#cineOverlay::after { content: ''; position: absolute; inset: 0; background: #000; opacity: var(--fade, 0); }
+.cine-bar { position: absolute; left: 0; right: 0; height: 7.5%; background: #000; }
+.cine-bar.top { top: 0; }
+.cine-bar.bot { bottom: 0; }
+.cine-title { position: absolute; left: 0; right: 0; top: 38%; text-align: center; text-shadow: 0 4px 24px rgba(0, 0, 0, 0.55); }
+.cine-title h1 { margin: 0; font-size: 7.4vw; font-weight: 800; letter-spacing: 0.08em; font-style: italic; }
+.cine-title p { margin: 0.6vw 0 0; font-size: 1.7vw; font-weight: 600; letter-spacing: 0.32em; text-transform: uppercase; }
+.cine-tag { position: absolute; left: 4.2%; bottom: 11%; font-size: 1.45vw; font-weight: 700; letter-spacing: 0.22em; padding: 0.5vw 1vw; border-left: 0.35vw solid #e10600; background: rgba(8, 10, 18, 0.45); }
+.cine-end { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; opacity: 0; background: radial-gradient(ellipse at center, rgba(5, 8, 16, 0.55), rgba(5, 8, 16, 0.2) 70%); text-shadow: 0 4px 28px rgba(0, 0, 0, 0.6); }
+.cine-end h1 { margin: 0; font-size: 8vw; font-weight: 800; font-style: italic; letter-spacing: 0.08em; }
+.cine-end p { margin: 0.4vw 0 1.4vw; font-size: 1.8vw; font-weight: 600; letter-spacing: 0.18em; text-transform: uppercase; }
+.cine-end span { font-size: 1.3vw; font-weight: 700; letter-spacing: 0.3em; text-transform: uppercase; padding: 0.6vw 1.4vw; border: 2px solid #fff; border-radius: 0.3vw; }
