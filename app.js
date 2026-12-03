@@ -644,8 +644,14 @@ function addOutlineShell(mesh, scale = 1.09) {
 /* ===================== LOOK: "REAL LIGHT" (?look=real) ===================== */
 // Same clean shapes, physically based light: PBR materials, sky-lit environment, soft shadows,
 // ambient occlusion, aerial-perspective haze and bloom. No ink outlines, no stepped toon bands.
-const LOOK = (new URLSearchParams(location.search).get('look') || '') === 'real' ? 'real' : 'toon';
-const REAL = LOOK === 'real';
+// LOOK: 'real' (full), 'lite' (real light without AO, for phones) or 'toon' (original outlined style)
+const IS_PHONE = window.matchMedia('(pointer: coarse)').matches || Math.min(window.innerWidth, window.innerHeight) < 600;
+const LOOK = (() => {
+  let v = new URLSearchParams(location.search).get('look');
+  if (!v) { try { v = localStorage.getItem('apexLook'); } catch (err) { /* ignore */ } }
+  return ['real', 'lite', 'toon'].includes(v) ? v : (IS_PHONE ? 'lite' : 'real');
+})();
+const REAL = LOOK !== 'toon';
 let composer = null, gtaoPass = null, bloomPass = null, realEnvRT = null, pmremGen = null;
 const realMatCache = new WeakMap();
 const realMatPairs = [];
@@ -697,24 +703,43 @@ function realConvert(root = scene) {
   }
 }
 
+function bindLookRow() {
+  document.querySelectorAll('#lookRow [data-look]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.look === LOOK);
+    b.addEventListener('click', () => {
+      if (b.dataset.look === LOOK) return;
+      try { localStorage.setItem('apexLook', b.dataset.look); } catch (err) { /* ignore */ }
+      const u = new URL(location.href);
+      u.searchParams.delete('look');
+      location.href = u.toString();
+    });
+  });
+}
+
 function initRealLook() {
+  bindLookRow();
   if (!REAL) return;
-  REAL_SKY.day = makeSkyGradientTex([[0, '#3d6fb6'], [0.3, '#7ea7d8'], [0.47, '#c9dbec'], [0.52, '#e3ebf2'], [1, '#9aa7b3']]);
-  REAL_SKY.sunset = makeSkyGradientTex([[0, '#26315c'], [0.28, '#6d6a92'], [0.42, '#d39a86'], [0.5, '#ffc98f'], [0.54, '#ffd9a8'], [1, '#5a463c']]);
+  REAL_SKY.day = makeSkyGradientTex([[0, '#2f63ad'], [0.3, '#5f92d0'], [0.46, '#a9c6e6'], [0.52, '#cfdcea'], [1, '#8a97a3']]);
+  REAL_SKY.sunset = makeSkyGradientTex([[0, '#1f2a52'], [0.3, '#5c5a86'], [0.43, '#c98a78'], [0.5, '#ffb877'], [0.54, '#ffd09a'], [1, '#4a3a32']]);
   REAL_SKY.night = makeSkyGradientTex([[0, '#03050c'], [0.4, '#0a1022'], [0.5, '#1a2236'], [1, '#05070d']]);
   REAL_SKY.storm = makeSkyGradientTex([[0, '#3b4451'], [0.45, '#6c7683'], [0.52, '#8b949e'], [1, '#3a4048']]);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  sunLight.shadow.mapSize.set(4096, 4096);
+  const lite = LOOK === 'lite';
+  sunLight.shadow.mapSize.set(lite ? 2048 : 4096, lite ? 2048 : 4096);
+  if (lite) renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
   sunLight.shadow.normalBias = 0.04;
   sunLight.shadow.radius = 3;
   pmremGen = new THREE.PMREMGenerator(renderer);
   composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
-  gtaoPass = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
-  gtaoPass.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.4, thickness: 1.5, scale: 1.1, samples: 12 });
-  gtaoPass.blendIntensity = 0.85;
-  composer.addPass(gtaoPass);
-  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.32, 0.55, 0.88);
+  if (!lite) {
+    gtaoPass = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
+    gtaoPass.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.4, thickness: 1.5, scale: 1.1, samples: 12 });
+    gtaoPass.blendIntensity = 0.85;
+    composer.addPass(gtaoPass);
+  }
+  const bs = lite ? 0.5 : 1;
+  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth * bs, window.innerHeight * bs), 0.32, 0.55, 0.88);
   composer.addPass(bloomPass);
   composer.addPass(new OutputPass());
 }
@@ -723,10 +748,10 @@ function initRealLook() {
 function applyRealTheme(theme) {
   if (!REAL) return;
   const rig = {
-    day: { sun: 0xfff1dc, si: 3.0, sky: 0xbcd3ee, gnd: 0x7d7262, hi: 0.75, fog: 0xc6d7e8, fd: 0.00062, exp: 1.0, bloom: 0.25 },
-    sunset: { sun: 0xffb070, si: 3.4, sky: 0xe7b49a, gnd: 0x4a3328, hi: 0.6, fog: 0xe8b48c, fd: 0.00085, exp: 1.06, bloom: 0.42 },
-    night: { sun: 0xcad8ff, si: 1.5, sky: 0x2a3550, gnd: 0x07090f, hi: 0.35, fog: 0x0b1020, fd: 0.0011, exp: 1.12, bloom: 0.75 },
-    storm: { sun: 0xd5dde6, si: 1.1, sky: 0x8a96a4, gnd: 0x3a3f46, hi: 0.95, fog: 0x7f8a96, fd: 0.0032, exp: 1.0, bloom: 0.15 }
+    day: { sun: 0xfff0d8, si: 3.4, sky: 0xa9c6ea, gnd: 0x7a6e5c, hi: 0.85, env: 0.75, fog: 0xb4c9e0, fd: 0.00042, exp: 0.92, bloom: 0.2 },
+    sunset: { sun: 0xffa45c, si: 3.6, sky: 0xd9a58e, gnd: 0x4a3328, hi: 0.6, env: 0.6, fog: 0xd99f7e, fd: 0.00058, exp: 0.98, bloom: 0.4 },
+    night: { sun: 0xcad8ff, si: 1.8, sky: 0x3a4870, gnd: 0x10131c, hi: 0.75, env: 0.45, fog: 0x0b1020, fd: 0.0011, exp: 1.25, bloom: 0.7 },
+    storm: { sun: 0xd5dde6, si: 1.0, sky: 0x8a96a4, gnd: 0x3a3f46, hi: 0.85, env: 0.7, fog: 0x7f8a96, fd: 0.0030, exp: 1.0, bloom: 0.12 }
   }[theme];
   sunLight.color.setHex(rig.sun);
   sunLight.intensity = rig.si;
@@ -748,7 +773,7 @@ function applyRealTheme(theme) {
     if (realEnvRT) realEnvRT.dispose();
     realEnvRT = pmremGen.fromScene(envScene, 0.04);
     scene.environment = realEnvRT.texture;
-    scene.environmentIntensity = theme === 'night' ? 0.25 : 0.8;
+    scene.environmentIntensity = rig.env;
   }
   realConvert();
 }
@@ -2408,7 +2433,7 @@ function buildOsmCity(biome) {
     if (b.n && /casino/i.test(b.n)) col.setHex(0xfde68a);
     rc.setHex(b.rc ? 0x9a3412 : roofPal[Math.floor(rnd * 613) % roofPal.length]);
     if (b.rc) { try { rc.setStyle(b.rc); } catch (e) { /* keep palette */ } }
-    if (b.t === 'grandstand') { col.setHex(0x475569); rc.setHex(0x1d4ed8); }
+    if (b.t === 'grandstand') { col.setHex(0xb4b9bf); rc.setHex(0x1d4ed8); }
     const plain = OSM_PLAIN.has(b.t) || h < 4.5;
     const sgn = b.A >= 0 ? 1 : -1;
     const poly = b.poly;
@@ -6610,7 +6635,7 @@ async function boot() {
   }
   if (params.get('debug') === '1') window.__dbg = { scene, state, camera, THREE, input, step: stepGame, profileSpeed, sampleTrack, assists, career, ghost, PITL: () => PITL, pitWorld, setCamMode, carMeshes, startSeasonRound, buyUpgrade, renderMenuCareer };
 
-  if (params.get('cine') === '1') window.__cine = { setup: cineSetup, frame: cineFrame, shots: CINE_SHOTS.length, stop: () => { CINE.on = false; document.body.classList.remove('cine'); } };
+  if (params.get('cine') === '1') window.__cine = { setup: cineSetup, frame: cineFrame, shots: CINE_SHOTS.length, stop: () => { CINE.on = false; document.body.classList.remove('cine'); }, dbg: { scene, get camera() { return camera; }, THREE } };
   renderMenuCareer();
   requestAnimationFrame(loop);
 }

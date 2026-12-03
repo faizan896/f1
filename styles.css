@@ -1036,3 +1036,5 @@ body.cine #overlayCanvas { display: none !important; }
 .cine-end h1 { margin: 0; font-size: 8vw; font-weight: 800; font-style: italic; letter-spacing: 0.08em; }
 .cine-end p { margin: 0.4vw 0 1.4vw; font-size: 1.8vw; font-weight: 600; letter-spacing: 0.18em; text-transform: uppercase; }
 .cine-end span { font-size: 1.3vw; font-weight: 700; letter-spacing: 0.3em; text-transform: uppercase; padding: 0.6vw 1.4vw; border: 2px solid #fff; border-radius: 0.3vw; }
+.mode-row.mode-row-3 { grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.mode-row-3 .mode-opt { font-size: 10px; padding: 9px 4px; }
