@@ -1408,7 +1408,7 @@ function buildTerrain(biome) {
   const flatGeo = geo.toNonIndexed();
   flatGeo.computeVertexNormals();
   geo.dispose();
-  const mat = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: toonGradientMap, flatShading: true });
+  const mat = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: toonGradientMap });
   nightDimMats.push(mat);
   const terrain = new THREE.Mesh(flatGeo, mat);
   terrain.position.set(cx, 0, cz);
@@ -1451,7 +1451,7 @@ function buildTerrain(biome) {
     nightDimMats.push(villaMat, roofMat);
   }
   const treeItems = biome === 'harbor' ? items.filter((it) => it.k >= 0.35).slice(0, 380) : items;
-  const treeMat = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap, flatShading: true });
+  const treeMat = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap });
   nightDimMats.push(treeMat);
   const treePal = biome === 'park' ? [0x2f5d1a, 0x3f6212, 0x365314] : biome === 'harbor' ? [0x3f5f2a, 0x4d6b2a, 0x556b2f] : [0x234e17, 0x2f5d1a, 0x3f6212];
   // Deciduous / blossom canopies are round, only conifers are cones
@@ -2057,7 +2057,7 @@ function buildCityBlocks(items, style, palette, opts = {}) {
 function buildLayeredTrees(items, kind) {
   if (!items.length) return;
   const trunkMat = new THREE.MeshToonMaterial({ color: 0x5b3a24, gradientMap: toonGradientMap });
-  const leafMat = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap, flatShading: true });
+  const leafMat = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap });
   const palettes = {
     pine: [0x166534, 0x14532d, 0x15803d, 0x1d6b3a],
     broadleaf: [0x4d7c0f, 0x3f6212, 0x65a30d, 0x15803d],
@@ -2122,7 +2122,7 @@ function buildLayeredTrees(items, kind) {
 function buildPalms(items) {
   if (!items.length) return;
   const trunkMat = new THREE.MeshToonMaterial({ color: 0x8b5a3c, gradientMap: toonGradientMap });
-  const frondMat = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap, flatShading: true, side: THREE.DoubleSide });
+  const frondMat = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap, side: THREE.DoubleSide });
   const s = (it) => 0.85 + it.r * 0.4;
   // two-segment leaning trunk
   for (let seg = 0; seg < 2; seg++) {
@@ -3467,6 +3467,7 @@ function setupRaceGrid() {
   state.lapStartTime = 0;
   state.bestLap = null;
   state.topSpeed = 0;
+  $('hudBest').textContent = '--:--.---';
   syncAllMeshes(0.016);
 }
 
@@ -3474,6 +3475,7 @@ let countdownTimers = [];
 function startCountdown() {
   countdownTimers.forEach(clearTimeout);
   countdownTimers = [];
+  if (state.camMode === 'photo') setCamMode(state.prevCam || 'chase');
   initAudio();
   setupRaceGrid();
 
@@ -4194,6 +4196,7 @@ function updateCamera(dt) {
 
 function finishRace() {
   state.phase = 'finished';
+  renderHud();
   $('finPos').textContent = `P${state.player.pos}`;
   $('finTotal').textContent = formatTime(state.raceTime);
   $('finBest').textContent = state.bestLap ? formatTime(state.bestLap) : formatTime(state.raceTime / TOTAL_LAPS);
@@ -4421,11 +4424,15 @@ function bindEvents() {
     }
     if (e.code === 'KeyR') resetCarToTrack();
     if (e.code === 'KeyB') state.lookBack = true;
-    if (e.code === 'KeyP') setCamMode(state.camMode === 'photo' ? (state.prevCam || 'chase') : 'photo');
+    if (e.code === 'KeyP' && (state.phase === 'racing' || state.phase === 'countdown')) setCamMode(state.camMode === 'photo' ? (state.prevCam || 'chase') : 'photo');
     if (e.code === 'KeyM') toggleAudio();
     if (e.code === 'Enter' && state.phase === 'menu') startCountdown();
   });
 
+  window.addEventListener('blur', () => {
+    for (const k of Object.keys(input)) if (typeof input[k] === 'boolean') input[k] = false;
+    state.lookBack = false;
+  });
   window.addEventListener('keyup', (e) => {
     if (keyMap[e.code]) input[keyMap[e.code]] = false;
     if (e.code === 'KeyB') state.lookBack = false;
@@ -4464,6 +4471,9 @@ function bindEvents() {
     $('btnHudMenu').textContent = open ? 'CLOSE' : 'MENU';
   });
   $('btnTracks').addEventListener('click', () => {
+    countdownTimers.forEach(clearTimeout);
+    countdownTimers = [];
+    if (state.camMode === 'photo') setCamMode(state.prevCam || 'chase');
     state.phase = 'menu';
     $('finishModal').classList.add('hidden');
     $('startLights').classList.add('hidden');
@@ -4724,7 +4734,7 @@ async function boot() {
     }
     for (let i = 0; i < (Number.isNaN(startU) ? 120 : 30); i++) stepGame(0.04);
   }
-  if (params.get('debug') === '1') window.__dbg = { scene, state, camera, THREE, step: stepGame, profileSpeed };
+  if (params.get('debug') === '1') window.__dbg = { scene, state, camera, THREE, input, step: stepGame, profileSpeed };
 
   requestAnimationFrame(loop);
 }
