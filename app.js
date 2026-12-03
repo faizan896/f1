@@ -76,7 +76,6 @@ let kerbMatNight, kerbMatToon, kerbMeshes = [];
 let runoffMatNight, runoffMatToon, runoffMesh;
 let gantryLights = [];
 let outlineMeshes = [];
-let bridgeAccentMats = [];
 let marshalLedMats = [];
 let nightEmissiveMats = [];
 let nightDimMats = [];
@@ -704,6 +703,7 @@ function realConvert(root = scene) {
 }
 
 function bindLookRow() {
+  document.body.dataset.look = LOOK;
   document.querySelectorAll('#lookRow [data-look]').forEach((b) => {
     b.classList.toggle('active', b.dataset.look === LOOK);
     b.addEventListener('click', () => {
@@ -736,6 +736,15 @@ function initRealLook() {
     gtaoPass = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
     gtaoPass.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.4, thickness: 1.5, scale: 1.1, samples: 12 });
     gtaoPass.blendIntensity = 0.85;
+    // Smoke, spray, glass and glows must not cast AO: hide sprites and see-through meshes in the AO depth/normal pass
+    gtaoPass.overrideVisibility = function () {
+      const cache = this._visibilityCache;
+      this.scene.traverse((o) => {
+        cache.set(o, o.visible);
+        const m = o.material;
+        if (o.isPoints || o.isLine || o.isSprite || (m && !Array.isArray(m) && m.transparent && m.opacity < 0.95)) o.visible = false;
+      });
+    };
     composer.addPass(gtaoPass);
   }
   const bs = lite ? 0.5 : 1;
@@ -872,7 +881,6 @@ function buildWorldForCircuit() {
   }
   kerbMeshes = [];
   gantryLights = [];
-  bridgeAccentMats = [];
   marshalLedMats = [];
   nightEmissiveMats = [];
   nightDimMats = [];
@@ -891,7 +899,6 @@ function buildWorldForCircuit() {
   buildCircuitWorld();
   buildTracksideLandmarks();
   buildBiome(CIRCUITS[state.circuit].biome);
-  buildTvHelicopter();
   buildTvStations();
 
   outlineMeshes = outlineMeshes.filter((m) => {
@@ -1431,25 +1438,6 @@ function findCornerApexes(minCurv = 0.42, minGap = 0.03) {
   return out;
 }
 
-function findStraights(count = 3) {
-  const pts = state.trackPts;
-  const n = pts.length;
-  const scores = [];
-  for (let i = 0; i < n; i++) {
-    let mx = 0;
-    const w8 = Math.round(8 * (state.idxScale || 1));
-    for (let k = -w8; k <= w8; k += 2) mx = Math.max(mx, pts[(i + k + n) % n].curv);
-    scores.push({ u: i / n, mx });
-  }
-  scores.sort((a, b) => a.mx - b.mx);
-  const out = [];
-  for (const s of scores) {
-    if (out.length >= count) break;
-    if (Math.min(s.u, 1 - s.u) < 0.06) continue; // keep clear of the start gantry
-    if (out.every((o) => Math.min(Math.abs(o.u - s.u), 1 - Math.abs(o.u - s.u)) > 0.14)) out.push(s);
-  }
-  return out.map((s) => s.u);
-}
 
 function buildCircuitWorld() {
   const pts = state.trackPts;
@@ -1696,39 +1684,6 @@ function makeSignTexture(text, bg = '#ffffff', fg = '#0b0f19', accent = '#e10600
   return t;
 }
 
-// Wide overhead banner whose canvas matches the bridge's aspect, so the lettering is not stretched
-function makeBannerTexture(text, accent, aspect) {
-  const c = document.createElement('canvas');
-  c.width = 1024;
-  c.height = Math.max(64, Math.round(1024 / aspect));
-  const x = c.getContext('2d');
-  const h = c.height;
-  x.fillStyle = '#0b0f19';
-  x.fillRect(0, 0, 1024, h);
-  x.fillStyle = accent;
-  x.fillRect(0, 0, 1024, h * 0.12);
-  x.fillRect(0, h * 0.88, 1024, h * 0.12);
-  x.fillStyle = '#ffffff';
-  let size = h * 0.62;
-  x.font = `italic 700 ${size}px "Chakra Petch", sans-serif`;
-  const w = x.measureText(text).width;
-  if (w > 900) { size *= 900 / w; x.font = `italic 700 ${size}px "Chakra Petch", sans-serif`; }
-  x.textAlign = 'center';
-  x.textBaseline = 'middle';
-  x.fillText(text, 512, h * 0.53);
-  // chevrons either side of the title
-  x.fillStyle = accent;
-  for (const sx of [60, 964]) {
-    x.beginPath();
-    x.moveTo(sx - 18, h * 0.3); x.lineTo(sx + 18, h * 0.5); x.lineTo(sx - 18, h * 0.7);
-    x.closePath();
-    x.fill();
-  }
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 4;
-  return t;
-}
 
 function makeCrowdTexture() {
   const c = document.createElement('canvas');
@@ -1759,52 +1714,8 @@ function buildTracksideLandmarks() {
   const crowdMat = new THREE.MeshToonMaterial({ map: crowdTex, gradientMap: toonGradientMap });
   const cfg = CIRCUITS[state.circuit];
   const corners = findCornerApexes();
-  const straights = findStraights(3);
 
-  // 1. Overhead sponsor bridges placed on the circuit's real straights
-  const bridgeLabels = [
-    { label: 'APEX GP', accent: 0xe10600 },
-    { label: cfg.name + ' GP', accent: 0xf47600 },
-    { label: 'DRS ZONE', accent: 0x22c55e }
-  ];
   const pillarMat = new THREE.MeshToonMaterial({ color: 0x1e2433, gradientMap: toonGradientMap });
-  straights.forEach((u, idx) => {
-    const b = bridgeLabels[idx % bridgeLabels.length];
-    const p = sampleTrack(u);
-    const angle = Math.atan2(p.tx, p.tz);
-    const grp = new THREE.Group();
-    grp.position.set(p.x, p.y, p.z);
-    grp.rotation.y = angle;
-
-    const spanW = (TRACK_HALF_W + 3.2) * 2;
-    const lp = new THREE.Mesh(new THREE.BoxGeometry(1.5, 11.2, 2.2), pillarMat);
-    lp.position.set(-TRACK_HALF_W - 2.6, 5.6, 0);
-    lp.castShadow = true;
-    addOutlineShell(lp, 1.07);
-
-    const rp = new THREE.Mesh(new THREE.BoxGeometry(1.5, 11.2, 2.2), pillarMat);
-    rp.position.set(TRACK_HALF_W + 2.6, 5.6, 0);
-    rp.castShadow = true;
-    addOutlineShell(rp, 1.07);
-
-    const deckTex = makeBannerTexture(b.label, '#' + b.accent.toString(16).padStart(6, '0'), spanW / 2.8);
-    const deckMat = new THREE.MeshBasicMaterial({ map: deckTex });
-    const deck = new THREE.Mesh(new THREE.BoxGeometry(spanW, 2.8, 2.0), [
-      pillarMat, pillarMat, pillarMat, pillarMat, deckMat, deckMat
-    ]);
-    deck.position.set(0, 10.6, 0);
-    deck.castShadow = true;
-    addOutlineShell(deck, 1.03);
-
-    const ledMat = new THREE.MeshBasicMaterial({ color: b.accent });
-    const led = new THREE.Mesh(new THREE.BoxGeometry(spanW + 0.2, 0.32, 2.15), ledMat);
-    led.position.set(0, 9.1, 0);
-    bridgeAccentMats.push(ledMat);
-
-    grp.add(lp, rp, deck, led);
-    worldGroup.add(grp);
-  });
-
   // 2. Grandstands on the outside of the biggest corners (only where there is room)
   const roofColors = [0xe10600, 0x0284c7, 0xf47600, 0x22c55e];
   const standCorners = [...corners].sort((a, b) => b.curv - a.curv).slice(0, 6);
@@ -1833,7 +1744,7 @@ function buildTracksideLandmarks() {
 
   const sf = sampleTrack(0);
 
-  // 4. 150 / 100 / 50 braking boards + chevron signs at every detected corner
+  // 4. 150 / 100 / 50 braking boards at every detected corner
   const postMat = new THREE.MeshBasicMaterial({ color: 0x0b0f19 });
   const metresToU = (m) => m / state.trackLen;
   const brkLabels = [
@@ -1872,24 +1783,6 @@ function buildTracksideLandmarks() {
       board.add(post, face);
       worldGroup.add(board);
     }
-
-    // Chevron board on the outside of the apex, pointing the way through the turn
-    const dist = TRACK_HALF_W + 3.6;
-    const cx = apex.x + apex.nx * outside * dist;
-    const cz = apex.z + apex.nz * outside * dist;
-    if (!isClearOfTrack(cx, cz, TRACK_HALF_W + 1.5)) continue;
-    const cSign = new THREE.Group();
-    cSign.position.set(cx, apex.y, cz);
-    cSign.rotation.y = Math.atan2(apex.tx, apex.tz) + Math.PI;
-    const post = new THREE.Mesh(new THREE.BoxGeometry(0.22, 2.8, 0.22), postMat);
-    post.position.y = 1.4;
-    const face = new THREE.Mesh(
-      new THREE.BoxGeometry(2.6, 1.35, 0.18),
-      getSignMat(turnRight ? '>>' : '<<', '#0b0f19', '#facc15', '#facc15')
-    );
-    face.position.y = 2.4;
-    cSign.add(post, face);
-    worldGroup.add(cSign);
   }
 
   // 5. Continuous red/white Tecpro barrier walls (all the way round at Monaco)
@@ -2894,45 +2787,6 @@ function buildDetailedStand(grp, len, roofColor, crowdMat, pillarMat, withScreen
   }
 }
 
-// TV helicopter that circles the action
-function buildTvHelicopter() {
-  const heli = new THREE.Group();
-  const bodyMat = new THREE.MeshToonMaterial({ color: 0xf8fafc, gradientMap: toonGradientMap });
-  const stripeMat = new THREE.MeshBasicMaterial({ color: 0xe10600 });
-  const darkMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
-  const body = new THREE.Mesh(new THREE.SphereGeometry(1.6, 10, 8), bodyMat);
-  body.scale.set(1, 0.85, 1.6);
-  const glass = new THREE.Mesh(new THREE.SphereGeometry(1.1, 8, 6), darkMat);
-  glass.position.set(0, 0.25, 1.4);
-  glass.scale.set(1, 0.7, 0.8);
-  const tail = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.4, 4.6), bodyMat);
-  tail.position.set(0, 0.3, -3.6);
-  const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.18, 4.6), stripeMat);
-  stripe.position.set(0, 0.55, -3.6);
-  const rotor = new THREE.Mesh(new THREE.BoxGeometry(9, 0.08, 0.4), darkMat);
-  rotor.position.y = 1.6;
-  const rotor2 = rotor.clone();
-  rotor2.rotation.y = Math.PI / 2;
-  const hub = new THREE.Group();
-  hub.add(rotor, rotor2);
-  const skid = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.1, 3), darkMat);
-  skid.position.y = -1.5;
-  heli.add(body, glass, tail, stripe, hub, skid);
-  addOutlineShell(body, 1.08);
-  worldGroup.add(heli);
-  let ang = 0;
-  animatedProps.push((t, dt) => {
-    const p = state.player;
-    if (!p) return;
-    ang += dt * 0.32;
-    const tx = p.wx + Math.cos(ang) * 70, tz = p.wz + Math.sin(ang) * 70;
-    heli.position.x += (tx - heli.position.x) * Math.min(1, dt * 0.8);
-    heli.position.z += (tz - heli.position.z) * Math.min(1, dt * 0.8);
-    heli.position.y = 48 + Math.sin(t * 0.7) * 2;
-    heli.lookAt(p.wx, 30, p.wz);
-    hub.rotation.y += dt * 38;
-  });
-}
 
 // City land drawn as a fat stroke of the circuit, so the harbour shows wherever the city ends
 function buildLandMask(halfWidth, landCol, edgeCol) {
@@ -3816,12 +3670,13 @@ function updateSmoke(dt) {
     const k = u.life / u.max;
     if (k >= 1) { sp.visible = false; continue; }
     sp.position.x += u.vx * dt;
-    sp.position.y += u.vy * dt;
+    u.y = (u.y ?? sp.position.y) + u.vy * dt;
     sp.position.z += u.vz * dt;
     u.vx *= 0.96; u.vz *= 0.96;
-    const sc = u.s0 * (1 + k * 3);
+    const sc = u.s0 * (1 + k * 1.8);
     sp.scale.set(sc, sc, sc);
-    sp.material.opacity = (1 - k) * 0.3;
+    sp.position.y = u.y + sc * 0.3; // keep the puff above the asphalt so it never cuts a hard edge on the ground
+    sp.material.opacity = (1 - k) * (1 - k) * 0.32;
     sp.material.color.setHex(night ? 0x94a3b8 : 0xe5e7eb);
   }
 }
@@ -3872,14 +3727,15 @@ function emitCarFx(c, entry, braking, dt) {
   const lockup = c.isPlayer ? !!c.lockup && c.speed > 8 : braking && c.speed > 55 && c.brake > 0.9;
   const slide = c.isPlayer && ((c.slide || 0) > 0.35 || (c.wheelspin || 0) > 0.2) && c.speed > 6;
   if (c.isPlayer) { if ((lockup || slide) && !wet) laySkid(c, lockup); else skidLast = null; }
-  const launch = c.speed > 1 && c.speed < 22 && (c.isPlayer ? input.gas : true) && state.raceTime < 6;
+  // A real F1 launch leaves only a light puff of rubber smoke for the first few metres
+  const launch = c.speed > 1 && c.speed < 14 && (c.isPlayer ? input.gas : true) && state.raceTime < 4;
   if (!wet && (lockup || slide || launch)) {
-    const rate = launch ? 22 : lockup ? 16 : 9;
+    const rate = launch ? 4 : lockup ? 16 : 9;
     if (Math.random() < rate * dt) {
       const front = lockup && !launch;
       const zOff = front ? 1.92 : -1.68;
       for (const sx of [-1, 1]) {
-        emitSmoke(c.wx + fx * zOff + rx * sx * 0.8, y, c.wz + fz * zOff + rz * sx * 1.0, -fx * c.speed * 0.2, -fz * c.speed * 0.2, launch ? 1.3 : 0.9);
+        emitSmoke(c.wx + fx * zOff + rx * sx * 0.8, y, c.wz + fz * zOff + rz * sx * 1.0, -fx * c.speed * 0.2, -fz * c.speed * 0.2, launch ? 0.6 : 0.9);
       }
     }
   }
@@ -4186,6 +4042,9 @@ function startCountdown(season = false) {
   for (const m of gantryLights) m.color.setHex(0xef4444);
 
   state.phase = 'countdown';
+  document.body.classList.add('show-hints');
+  clearTimeout(state.hintTimer);
+  state.hintTimer = setTimeout(() => document.body.classList.remove('show-hints'), 11000);
 
   for (let i = 0; i < 5; i++) {
     countdownTimers.push(setTimeout(() => {
@@ -5150,10 +5009,7 @@ function stepGame(dt) {
   sorted.forEach((c, idx) => { c.pos = idx + 1; });
   if (player.pos < prevPlayerPos && state.raceTime > 2.5) {
     const passed = sorted[player.pos];
-    if (!state.autopilot) {
-      showBanner(`▲ P${player.pos} · OVERTAKE${passed ? ' ON ' + passed.code : ''}!`, 1250);
-      playBeep(740, 0.11, 0.09);
-    }
+    if (!state.autopilot) playBeep(740, 0.11, 0.09);
     if (state.raceTime > 6) onPlayerOvertake(passed);
   } else if (player.pos > prevPlayerPos && state.raceTime > 6 && !state.pit) {
     onPlayerPassed(sorted[player.pos - 2]);
@@ -5896,93 +5752,11 @@ function finishRace() {
 }
 
 /* ===================== 8. HUD, MINIMAP & PROJECTED RIVAL TAGS ===================== */
+// Broadcast rule: nothing is drawn over the road (no floating tags, arrows or speed lines)
 function drawOverlayLabels() {
   const w = overlayCanvas.clientWidth;
   const h = overlayCanvas.clientHeight;
-  if (!w || !h) return;
-  overlayCtx.clearRect(0, 0, w, h);
-  if (state.phase === 'menu') return;
-
-  const isToon = state.theme === 'day' || state.theme === 'sunset';
-  const proj = new THREE.Vector3();
-  const p = state.player;
-
-  // High-Speed Radial Speed Lines (>260 km/h or DRS Boost)
-  const kmh = Math.abs(p.speed) * 3.6;
-  if (kmh > 255 || p.drs) {
-    const intensity = Math.min(1, (kmh - 245) / 85 + (p.drs ? 0.35 : 0));
-    const cx = w / 2, cy = h / 2;
-    const radOuter = Math.hypot(cx, cy);
-    const t = performance.now() * 0.014;
-    overlayCtx.save();
-    overlayCtx.strokeStyle = p.drs
-      ? `rgba(34, 197, 94, ${(0.28 * intensity).toFixed(2)})`
-      : (isToon ? `rgba(255, 255, 255, ${(0.32 * intensity).toFixed(2)})` : `rgba(226, 232, 240, ${(0.26 * intensity).toFixed(2)})`);
-    overlayCtx.lineWidth = p.drs ? 2.2 : 1.5;
-    for (let i = 0; i < 20; i++) {
-      const ang = (i / 20) * Math.PI * 2 + Math.sin(t + i) * 0.03;
-      const r0 = radOuter * (0.64 + ((i * 19 + Math.floor(t * 2)) % 10) * 0.018);
-      const r1 = radOuter * 1.04;
-      overlayCtx.beginPath();
-      overlayCtx.moveTo(cx + Math.cos(ang) * r0, cy + Math.sin(ang) * r0);
-      overlayCtx.lineTo(cx + Math.cos(ang) * r1, cy + Math.sin(ang) * r1);
-      overlayCtx.stroke();
-    }
-    overlayCtx.restore();
-  }
-
-  // Upcoming Sharp Corner Approach Cue
-  if (state.phase === 'racing' && kmh > 170) {
-    const lookPt = sampleTrack((p.u + 40 / state.trackLen) % 1);
-    const curPt = sampleTrack(p.u);
-    if (lookPt.curv > 0.24) {
-      const cross = curPt.tx * lookPt.tz - curPt.tz * lookPt.tx;
-      const label = cross > 0 ? 'RIGHT TURN ►' : '◄ LEFT TURN';
-      const bw = 132, bh = 26, bx = (w - bw) / 2, by = 22;
-      overlayCtx.fillStyle = isToon ? '#facc15' : 'rgba(250, 204, 21, 0.92)';
-      overlayCtx.fillRect(bx, by, bw, bh);
-      overlayCtx.strokeStyle = '#0b0f19';
-      overlayCtx.lineWidth = 2;
-      overlayCtx.strokeRect(bx, by, bw, bh);
-      overlayCtx.fillStyle = '#0b0f19';
-      overlayCtx.font = '700 12px "Chakra Petch", sans-serif';
-      overlayCtx.textAlign = 'center';
-      overlayCtx.textBaseline = 'middle';
-      overlayCtx.fillText(label, w / 2, by + bh / 2 + 0.5);
-      overlayCtx.textAlign = 'left';
-    }
-  }
-
-  for (const c of state.cars) {
-    if (c.isPlayer) continue;
-    const dist = Math.hypot(c.wx - p.wx, c.wz - p.wz);
-    if (dist > 95) continue;
-
-    proj.set(c.wx, (c.y || 0) + 2.5, c.wz);
-    proj.project(camera);
-    if (proj.z > 1) continue;
-
-    const sx = (proj.x * 0.5 + 0.5) * w;
-    const sy = (-proj.y * 0.5 + 0.5) * h;
-    if (sx < -40 || sx > w + 40 || sy < -20 || sy > h + 20) continue;
-
-    const tagW = 50, tagH = 17;
-    const tx = sx - tagW / 2, ty = sy - tagH - 6;
-
-    overlayCtx.fillStyle = isToon ? '#ffffff' : 'rgba(9,10,14,0.88)';
-    overlayCtx.fillRect(tx, ty, tagW, tagH);
-    overlayCtx.strokeStyle = isToon ? '#0b0f19' : 'rgba(255,255,255,0.22)';
-    overlayCtx.lineWidth = isToon ? 1.8 : 1;
-    overlayCtx.strokeRect(tx, ty, tagW, tagH);
-
-    overlayCtx.fillStyle = c.color;
-    overlayCtx.fillRect(tx, ty, 3.5, tagH);
-
-    overlayCtx.font = '700 10px "Chakra Petch", sans-serif';
-    overlayCtx.fillStyle = isToon ? '#0b0f19' : '#fafafa';
-    overlayCtx.textBaseline = 'middle';
-    overlayCtx.fillText(`${c.pos} ${c.code}`, tx + 7, ty + tagH / 2 + 0.5);
-  }
+  if (w && h) overlayCtx.clearRect(0, 0, w, h);
 }
 
 function drawMinimap() {
