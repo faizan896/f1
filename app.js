@@ -16,12 +16,13 @@ const minimapCtx = minimapCanvas.getContext('2d');
 
 const TRACK_SCALE = 250;
 let TRACK_HALF_W = 8.4;
-const RAW_TO_UNITS = 250 / 7335; // OpenF1 decimetres -> world units (Lusail calibration)
+const RAW_TO_UNITS = 0.1; // OpenF1 decimetres -> metres: the world is true 1:1 scale (1 unit = 1 m)
+const TRACK_STEP = 4; // resampled centre-line spacing in metres
 const CIRCUITS = {
-  lusail: { file: 'lusail-track.json', name: 'LUSAIL', gp: 'QATAR GRAND PRIX', kicker: 'LUSAIL INTERNATIONAL CIRCUIT', biome: 'desert', scaleMul: 1.0, halfW: 8.4, runoff: 0x64748b, gravel: '#e3bf86' },
-  monaco: { file: 'monaco-track.json', name: 'MONACO', gp: 'MONACO GRAND PRIX', kicker: 'CIRCUIT DE MONACO', biome: 'harbor', scaleMul: 1.7, halfW: 6.2, runoff: 0xa8a29e, gravel: null, tunnel: [0.455, 0.53] },
-  monza:  { file: 'monza-track.json',  name: 'MONZA',  gp: 'ITALIAN GRAND PRIX', kicker: 'AUTODROMO NAZIONALE MONZA', biome: 'forest', scaleMul: 1.0, halfW: 8.4, runoff: 0x5b6472, gravel: '#cdbf9c', paint: 0x15803d },
-  suzuka: { file: 'suzuka-track.json', name: 'SUZUKA', gp: 'JAPANESE GRAND PRIX', kicker: 'SUZUKA INTERNATIONAL RACING COURSE', biome: 'park', scaleMul: 1.0, halfW: 8.0, runoff: 0x4d7c0f, gravel: '#d8c9a3', bridge: { u: 0.844, height: 6.8, sigma: 0.03 } }
+  lusail: { file: 'lusail-track.json', name: 'LUSAIL', gp: 'QATAR GRAND PRIX', kicker: 'LUSAIL INTERNATIONAL CIRCUIT', biome: 'desert', halfW: 7.5, runoff: 0x64748b, gravel: '#e3bf86' },
+  monaco: { file: 'monaco-track.json', name: 'MONACO', gp: 'MONACO GRAND PRIX', kicker: 'CIRCUIT DE MONACO', biome: 'harbor', halfW: 5.6, grip: 0.62, runoff: 0xa8a29e, gravel: null, tunnel: [0.455, 0.53] },
+  monza:  { file: 'monza-track.json',  name: 'MONZA',  gp: 'ITALIAN GRAND PRIX', kicker: 'AUTODROMO NAZIONALE MONZA', biome: 'forest', halfW: 7.2, runoff: 0x5b6472, gravel: '#cdbf9c', paint: 0x15803d },
+  suzuka: { file: 'suzuka-track.json', name: 'SUZUKA', gp: 'JAPANESE GRAND PRIX', kicker: 'SUZUKA INTERNATIONAL RACING COURSE', biome: 'park', halfW: 6.8, runoff: 0x4d7c0f, gravel: '#d8c9a3', bridge: { u: 0.844, height: 7.5, sigma: 0.012 } }
 };
 const TOTAL_LAPS = 3;
 const COMPOUND_COLOR = { S: '#E10600', M: '#EAB308', H: '#E5E7EB' };
@@ -164,13 +165,19 @@ function buildTrackSpline(rawPts, cfg = CIRCUITS.lusail) {
   const angle = -0.32;
   const ca = Math.cos(angle), sa = Math.sin(angle);
 
-  const pts = rawPts.map(([x, y]) => {
+  const ctrl = rawPts.map(([x, y]) => {
     const nx = (x - cx) * k;
     const ny = -(y - cy) * k;
-    return { x: nx * ca - ny * sa, z: nx * sa + ny * ca, y: 0 };
+    return { x: nx * ca - ny * sa, z: nx * sa + ny * ca };
   });
+  // Drop a duplicated closing point, then resample a closed centripetal Catmull-Rom to TRACK_STEP metres
+  const c0 = ctrl[0], cl = ctrl[ctrl.length - 1];
+  if (Math.hypot(c0.x - cl.x, c0.z - cl.z) < 1) ctrl.pop();
+  const pts = resampleClosed(ctrl, TRACK_STEP);
+  const nRaw = ctrl.length;
 
   const n = pts.length;
+  const R = n / nRaw; // index windows below were tuned for the raw OpenF1 spacing
   // Optional overpass elevation (Suzuka figure-8 crossover bridge)
   if (cfg.bridge) {
     const { u, height, sigma } = cfg.bridge;
@@ -198,8 +205,9 @@ function buildTrackSpline(rawPts, cfg = CIRCUITS.lusail) {
     pts[i].nz = pts[i].tx;
   }
   for (let i = 0; i < n; i++) {
-    const p2 = pts[(i - 4 + n) % n];
-    const n2 = pts[(i + 4) % n];
+    const w4 = Math.round(4 * R);
+    const p2 = pts[(i - w4 + n) % n];
+    const n2 = pts[(i + w4) % n];
     const a1 = Math.atan2(p2.tz, p2.tx);
     const a2 = Math.atan2(n2.tz, n2.tx);
     let da = Math.abs(a2 - a1);
@@ -222,7 +230,8 @@ function buildTrackSpline(rawPts, cfg = CIRCUITS.lusail) {
   }
   for (let i = 0; i < n; i++) {
     let acc = 0, accW = 0;
-    for (let k = -12; k <= 12; k++) {
+    const w12 = Math.round(12 * R);
+    for (let k = -w12; k <= w12; k++) {
       const v = kRaw[(i + k + n) % n];
       if (Math.abs(k) <= 3) { pts[i].kc = (pts[i].kc || 0) + v / 7; }
       acc += v; accW++;
@@ -233,7 +242,7 @@ function buildTrackSpline(rawPts, cfg = CIRCUITS.lusail) {
   const hw = cfg.halfW || 8.4;
   for (let i = 0; i < n; i++) {
     const k = pts[i].kWide;
-    pts[i].rl = Math.sign(k) * Math.min(1, Math.abs(k) / 0.03) * hw * 0.58;
+    pts[i].rl = Math.sign(k) * Math.min(1, Math.abs(k) / 0.012) * hw * 0.58;
   }
 
   // Minimap bounding box
@@ -245,7 +254,89 @@ function buildTrackSpline(rawPts, cfg = CIRCUITS.lusail) {
     if (p.z > bz1) bz1 = p.z;
   }
   state.minimapBounds = { bx0, bx1, bz0, bz1 };
+  state.idxScale = R;
+  buildTrackGrid(pts);
+  buildSpeedProfile(pts, cfg.grip || 1);
   return pts;
+}
+
+function resampleClosed(ctrl, step) {
+  const m = ctrl.length;
+  const P = (i) => ctrl[((i % m) + m) % m];
+  // Dense centripetal Catmull-Rom samples, then walk them at an even arc-length step
+  const dense = [];
+  for (let i = 0; i < m; i++) {
+    const p0 = P(i - 1), p1 = P(i), p2 = P(i + 1), p3 = P(i + 2);
+    const segs = Math.max(4, Math.ceil(Math.hypot(p2.x - p1.x, p2.z - p1.z) / 0.5));
+    for (let s = 0; s < segs; s++) {
+      const t = s / segs, t2 = t * t, t3 = t2 * t;
+      const f = (a, b, c, d) => 0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+      dense.push({ x: f(p0.x, p1.x, p2.x, p3.x), z: f(p0.z, p1.z, p2.z, p3.z) });
+    }
+  }
+  let total = 0;
+  for (let i = 0; i < dense.length; i++) {
+    const a = dense[i], b = dense[(i + 1) % dense.length];
+    total += Math.hypot(b.x - a.x, b.z - a.z);
+  }
+  const n = Math.round(total / step);
+  const st = total / n;
+  const out = [{ x: dense[0].x, z: dense[0].z, y: 0 }];
+  let acc = 0, target = st;
+  for (let i = 0; i < dense.length && out.length < n; i++) {
+    const a = dense[i], b = dense[(i + 1) % dense.length];
+    const L = Math.hypot(b.x - a.x, b.z - a.z);
+    while (acc + L >= target && out.length < n) {
+      const f = (target - acc) / (L || 1);
+      out.push({ x: a.x + (b.x - a.x) * f, z: a.z + (b.z - a.z) * f, y: 0 });
+      target += st;
+    }
+    acc += L;
+  }
+  return out;
+}
+
+// Uniform grid over the centre-line so "is this spot clear of the track" queries stay fast at 1:1 scale
+const GRID_CELL = 24;
+function buildTrackGrid(pts) {
+  const g = new Map();
+  pts.forEach((p, i) => {
+    const key = Math.floor(p.x / GRID_CELL) + ',' + Math.floor(p.z / GRID_CELL);
+    if (!g.has(key)) g.set(key, []);
+    g.get(key).push(i);
+  });
+  state.trackGrid = g;
+}
+
+// Realistic speed trace: corner speed from lateral grip, then braking/traction limits along the lap
+function buildSpeedProfile(pts, grip = 1) {
+  const n = pts.length;
+  const V_MAX = 92, A_LAT = 46 * grip, A_BRK = 46, A_ACC = 11;
+  const v = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let k = 0;
+    for (let j = -3; j <= 3; j++) k += Math.abs(pts[(i + j + n) % n].kc || 0);
+    k /= 7;
+    v[i] = Math.min(V_MAX, Math.sqrt(A_LAT / Math.max(1e-5, k)));
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = n - 1; i >= 0; i--) {
+      const nx = (i + 1) % n;
+      const ds = Math.hypot(pts[nx].x - pts[i].x, pts[nx].z - pts[i].z);
+      v[i] = Math.min(v[i], Math.sqrt(v[nx] * v[nx] + 2 * A_BRK * ds));
+    }
+    for (let i = 0; i < n; i++) {
+      const pv = (i - 1 + n) % n;
+      const ds = Math.hypot(pts[i].x - pts[pv].x, pts[i].z - pts[pv].z);
+      v[i] = Math.min(v[i], Math.sqrt(v[pv] * v[pv] + 2 * A_ACC * ds * (1 - v[pv] / (V_MAX * 1.08))));
+    }
+  }
+  state.speedProfile = v;
+}
+function profileSpeed(u) {
+  const v = state.speedProfile, n = v.length;
+  const f = (((u % 1) + 1) % 1) * n, i0 = Math.floor(f) % n;
+  return v[i0] + (v[(i0 + 1) % n] - v[i0]) * (f - Math.floor(f));
 }
 
 function sampleTrack(u) {
@@ -490,7 +581,7 @@ function initThreeScene() {
 
   scene = new THREE.Scene();
   toonGradientMap = makeToonGradient();
-  camera = new THREE.PerspectiveCamera(48, 16 / 9, 0.5, 1600);
+  camera = new THREE.PerspectiveCamera(48, 16 / 9, 0.3, 6000);
 
   hemiLight = new THREE.HemisphereLight(0xe0f2fe, 0xd9a066, 1.1);
   scene.add(hemiLight);
@@ -517,7 +608,7 @@ function initThreeScene() {
   toonGroup = new THREE.Group();
   scene.add(nightGroup, toonGroup);
 
-  const gGeo = new THREE.PlaneGeometry(2400, 2400);
+  const gGeo = new THREE.PlaneGeometry(9000, 9000);
   worldGroundNight = new THREE.Mesh(
     gGeo,
     new THREE.MeshStandardMaterial({ color: 0x06070b, roughness: 0.92 })
@@ -624,9 +715,18 @@ async function loadCircuit(slug) {
 function isClearOfTrack(wx, wz, minDist) {
   const pts = state.trackPts;
   const m2 = minDist * minDist;
-  for (let i = 0; i < pts.length; i++) {
-    const dx = wx - pts[i].x, dz = wz - pts[i].z;
-    if (dx * dx + dz * dz < m2) return false;
+  const g = state.trackGrid;
+  const r = Math.ceil(minDist / GRID_CELL);
+  const gx = Math.floor(wx / GRID_CELL), gz = Math.floor(wz / GRID_CELL);
+  for (let ix = gx - r; ix <= gx + r; ix++) {
+    for (let iz = gz - r; iz <= gz + r; iz++) {
+      const cell = g.get(ix + ',' + iz);
+      if (!cell) continue;
+      for (const i of cell) {
+        const dx = wx - pts[i].x, dz = wz - pts[i].z;
+        if (dx * dx + dz * dz < m2) return false;
+      }
+    }
   }
   return true;
 }
@@ -639,7 +739,8 @@ function findCornerApexes(minCurv = 0.42, minGap = 0.03) {
     const c = pts[i].curv;
     if (c < minCurv) continue;
     let isPeak = true;
-    for (let k = -3; k <= 3; k++) {
+    const w3 = Math.round(3 * (state.idxScale || 1));
+    for (let k = -w3; k <= w3; k++) {
       if (k && pts[(i + k + n) % n].curv > c) { isPeak = false; break; }
     }
     if (isPeak) peaks.push({ u: i / n, curv: c });
@@ -657,7 +758,8 @@ function findStraights(count = 3) {
   const scores = [];
   for (let i = 0; i < n; i++) {
     let mx = 0;
-    for (let k = -8; k <= 8; k++) mx = Math.max(mx, pts[(i + k + n) % n].curv);
+    const w8 = Math.round(8 * (state.idxScale || 1));
+    for (let k = -w8; k <= w8; k += 2) mx = Math.max(mx, pts[(i + k + n) % n].curv);
     scores.push({ u: i / n, mx });
   }
   scores.sort((a, b) => a.mx - b.mx);
@@ -796,7 +898,7 @@ function buildCircuitWorld() {
   const mastMat = new THREE.MeshStandardMaterial({ color: 0x3b4254, roughness: 0.5 });
   const headGeo = new THREE.BoxGeometry(3.8, 1.6, 0.9);
 
-  const towerCount = Math.max(14, Math.round(state.trackLen / 100));
+  const towerCount = Math.max(14, Math.round(state.trackLen / 280));
   for (let i = 0; i < towerCount; i++) {
     const u = (i / towerCount + 0.025) % 1;
     const p = sampleTrack(u);
@@ -860,7 +962,7 @@ function buildSkyDome() {
   skyTextures.storm = makeSkyGradientTex([[0, '#0f172a'], [0.45, '#1e293b'], [0.65, '#334155'], [1, '#0f172a']]);
 
   skyDomeMesh = new THREE.Mesh(
-    new THREE.SphereGeometry(920, 24, 16),
+    new THREE.SphereGeometry(2400, 24, 16),
     new THREE.MeshBasicMaterial({ map: skyTextures.day, side: THREE.BackSide, fog: false, depthWrite: false })
   );
   scene.add(skyDomeMesh);
@@ -1233,7 +1335,7 @@ const TERRAIN_STYLE = {
 function trackDistance(x, z) {
   const pts = state.trackPts;
   let best = Infinity;
-  for (let i = 0; i < pts.length; i += 2) {
+  for (let i = 0; i < pts.length; i += 6) {
     const dx = x - pts[i].x, dz = z - pts[i].z;
     const d = dx * dx + dz * dz;
     if (d < best) best = d;
@@ -1363,9 +1465,9 @@ function buildHorizon(biome) {
   if (!st) return;
   horizonGroup = new THREE.Group();
   const layers = [
-    { r: 1180, h: biome === 'harbor' ? 150 : 70, t: 0.38, freq: 9 },
-    { r: 1320, h: biome === 'harbor' ? 210 : 105, t: 0.6, freq: 6 },
-    { r: 1460, h: biome === 'harbor' ? 260 : 140, t: 0.8, freq: 4 }
+    { r: 1650, h: biome === 'harbor' ? 150 : 70, t: 0.38, freq: 9 },
+    { r: 1850, h: biome === 'harbor' ? 210 : 105, t: 0.6, freq: 6 },
+    { r: 2050, h: biome === 'harbor' ? 260 : 140, t: 0.8, freq: 4 }
   ];
   if (biome === 'desert') layers.forEach((l) => { l.h *= 0.45; });
   layers.forEach((L, li) => {
@@ -2089,6 +2191,7 @@ function makeGroundTexture(biome) {
 
 // Scatter positions near the circuit that keep clear of every part of the track
 function scatterNearTrack(count, minClear, maxDist, seed = 1) {
+  count = Math.round(count * Math.min(3, state.trackLen / 1900)); // densities were tuned on a ~1.9 km world
   let s = seed;
   const rand = () => {
     s = (s * 16807) % 2147483647;
@@ -2209,7 +2312,7 @@ function buildBiome(biome) {
   if (biome === 'harbor') {
     // Mediterranean sea everywhere, with a city "land" band wrapped around the circuit
     const sea = new THREE.Mesh(
-      new THREE.PlaneGeometry(2400, 2400),
+      new THREE.PlaneGeometry(9000, 9000),
       new THREE.MeshStandardMaterial({ color: 0x0284c7, map: makeWaveTexture(), roughness: 0.2, metalness: 0.3 })
     );
     sea.rotation.x = -Math.PI / 2;
@@ -2837,7 +2940,7 @@ function emitCarFx(c, entry, braking, dt) {
     }
   }
   // Titanium skid-block sparks bottoming out at very high speed
-  if (!wet && c.speed > 92 && Math.random() < dt * (state.theme === 'night' ? 9 : 4)) {
+  if (!wet && c.speed > 82 && Math.random() < dt * (state.theme === 'night' ? 9 : 4)) {
     emitTrailSparks(c.wx - fx * 1.2, y, c.wz - fz * 1.2, fx, fz);
   }
 }
@@ -2901,7 +3004,7 @@ function applyTheme(theme) {
 
   if (theme === 'day') {
     scene.background = new THREE.Color(0x38bdf8);
-    scene.fog = new THREE.Fog(0x7dd3fc, 340, 1050);
+    scene.fog = new THREE.Fog(0x7dd3fc, 500, 1900);
     sunLight.position.set(160, 210, 120);
     sunLight.color.setHex(0xffffff);
     sunLight.intensity = 2.1;
@@ -2911,7 +3014,7 @@ function applyTheme(theme) {
     rimLight.intensity = 0.25;
   } else if (isSunset) {
     scene.background = new THREE.Color(0xf97316);
-    scene.fog = new THREE.Fog(0xfdba74, 240, 880);
+    scene.fog = new THREE.Fog(0xfdba74, 380, 1600);
     sunLight.position.set(240, 62, -160);
     sunLight.color.setHex(0xffedd5);
     sunLight.intensity = 2.4;
@@ -2921,7 +3024,7 @@ function applyTheme(theme) {
     rimLight.intensity = 0.55;
   } else if (isNight) {
     scene.background = new THREE.Color(0x030408);
-    scene.fog = new THREE.FogExp2(0x030408, 0.0016);
+    scene.fog = new THREE.FogExp2(0x030408, 0.0011);
     sunLight.position.set(160, 210, 120);
     sunLight.color.setHex(0xdbeafe);
     sunLight.intensity = 1.75;
@@ -2932,7 +3035,7 @@ function applyTheme(theme) {
   } else {
     // STORM (Monsoon Rain)
     scene.background = new THREE.Color(0x1e293b);
-    scene.fog = new THREE.FogExp2(0x1e293b, 0.0042);
+    scene.fog = new THREE.FogExp2(0x1e293b, 0.0032);
     sunLight.position.set(120, 190, 90);
     sunLight.color.setHex(0x94a3b8);
     sunLight.intensity = 1.35;
@@ -3052,7 +3155,7 @@ function setupRaceGrid() {
         wx: g.wx,
         wz: g.wz,
         heading: g.heading,
-        speed: 0,       // world units/sec (0..108 -> maps to 0..352 km/h)
+        speed: 0,       // metres/sec (89 m/s = 320 km/h)
         steerAngle: 0,
         rpm: 5000,
         gear: 1,
@@ -3081,7 +3184,7 @@ function setupRaceGrid() {
         wz: g.wz,
         heading: g.heading,
         speed: 0,
-        targetPace: 84 + (21 - slot) * 0.75 + (Math.random() - 0.5) * 2.2,
+        targetPace: 0.95 + (21 - slot) * 0.0022 + (Math.random() - 0.5) * 0.008,
         laneOffset: g.lane,
         laneTarget: g.lane,
         laneTimer: 1 + Math.random() * 3,
@@ -3204,7 +3307,7 @@ function stepGame(dt) {
     const dz = c.wz - player.wz;
     const fwd = dx * pfx + dz * pfz;
     const lat = Math.abs(-dx * pfz + dz * pfx);
-    if (fwd > 4 && fwd < 26 && lat < 2.8 && player.speed > 45 && Math.abs(c.u - player.u) < 0.05) {
+    if (fwd > 5 && fwd < 45 && lat < 2.6 && player.speed > 40 && Math.abs(c.u - player.u) < 0.02) {
       inSlipstream = true;
       break;
     }
@@ -3219,29 +3322,39 @@ function stepGame(dt) {
 
   const isWet = state.theme === 'storm';
   const wetGrip = isWet ? 0.84 : 1.0;
-  const maxSpeed = (offTrack ? 58 : (isWet ? 89 : 96)) + (boosting ? 13 : 0) + (inSlipstream ? 6.5 : 0);
-  const accelRate = (boosting ? 54 : 39) * (isWet ? 0.92 : 1.0);
+  // metres per second: 89 m/s = 320 km/h, DRS/ERS and a tow add the last few km/h like the real cars
+  const maxSpeed = (offTrack ? 40 : (isWet ? 80 : 88)) + (boosting ? 4.5 : 0) + (inSlipstream ? 2.5 : 0);
+  // F1 traction: ~1.2g off the line, fading with drag towards top speed
+  const accelRate = (boosting ? 13 : 11.5) * (isWet ? 0.8 : 1.0);
 
-  if (input.gas) {
-    player.speed += (maxSpeed - player.speed) * Math.min(1, dt * (accelRate / Math.max(25, maxSpeed)));
-    if (player.speed < 20) player.speed += 36 * dt;
-  } else if (input.brake) {
-    if (player.speed > 0) player.speed = Math.max(0, player.speed - 82 * wetGrip * dt);
-    else player.speed = Math.max(-18, player.speed - 22 * dt);
+  let autoBrake = false;
+  if (state.autopilot) {
+    const want = profileSpeed(player.u + 6 / state.trackLen) * (isWet ? 0.85 : 0.97);
+    autoBrake = player.speed > want + 1.5;
+  }
+  if (input.gas && !autoBrake) {
+    player.speed += accelRate * Math.max(0.06, 1 - (player.speed / maxSpeed) ** 2) * dt;
+    if (player.speed > maxSpeed) player.speed += (maxSpeed - player.speed) * Math.min(1, dt * 2);
+  } else if (input.brake || autoBrake) {
+    // ~4-5g of braking at speed, less as downforce drops off
+    const decel = (22 + 26 * Math.min(1, player.speed / 80)) * wetGrip;
+    if (player.speed > 0) player.speed = Math.max(0, player.speed - decel * dt);
+    else player.speed = Math.max(-8, player.speed - 6 * dt);
   } else {
-    player.speed *= Math.pow(0.45, dt);
+    // lift-off: aero drag + engine braking
+    player.speed -= (1.5 + 0.0009 * player.speed * player.speed) * dt * Math.sign(player.speed);
     if (Math.abs(player.speed) < 0.2) player.speed = 0;
   }
 
   // Off-track sand drag
-  if (offTrack && player.speed > 55) {
-    player.speed -= 34 * dt;
+  if (offTrack && player.speed > 35) {
+    player.speed -= 14 * dt;
   }
 
   // Responsive speed-sensitive steering (optional autopilot for demo/attract mode)
   let steerInput = (input.left ? 1 : 0) - (input.right ? 1 : 0);
   if (state.autopilot) {
-    const ahead = sampleTrack(nearest.u + 0.012);
+    const ahead = sampleTrack(nearest.u + (10 + player.speed * 0.35) / state.trackLen);
     const want = Math.atan2(ahead.x - player.wx, ahead.z - player.wz);
     let diff = want - player.heading;
     while (diff > Math.PI) diff -= Math.PI * 2;
@@ -3249,8 +3362,10 @@ function stepGame(dt) {
     steerInput = Math.max(-1, Math.min(1, diff * 3));
   }
   player.steerAngle += (steerInput * 0.42 - player.steerAngle) * Math.min(1, dt * 14);
-  const speedRatio = Math.min(1, Math.abs(player.speed) / 96);
-  const turnRate = (2.45 - speedRatio * 0.95) * wetGrip * (player.speed >= 0 ? 1 : -1) * Math.min(1, Math.abs(player.speed) / 14);
+  // Yaw rate limited by lateral grip (~5g with downforce), so fast corners need a real radius
+  const av = Math.abs(player.speed);
+  const gripLat = (30 + 22 * Math.min(1, av / 70)) * wetGrip;
+  const turnRate = Math.min(1.9, gripLat / Math.max(1, av)) * (player.speed >= 0 ? 1 : -1) * Math.min(1, av / 6);
   player.heading += steerInput * turnRate * dt;
 
   player.wx += Math.sin(player.heading) * player.speed * dt;
@@ -3298,27 +3413,26 @@ function stepGame(dt) {
   const lapBase = player.totalProgress < 0 && player.u > 0.7 ? -1 : (player.lap - 1);
   player.totalProgress = lapBase + player.u;
 
-  const kmh = Math.round(Math.abs(player.speed) * 3.32);
+  const kmh = Math.round(Math.abs(player.speed) * 3.6);
   if (kmh > state.topSpeed) state.topSpeed = kmh;
   const prevGear = player.gear;
-  player.gear = player.speed < -0.5 ? 'R' : Math.max(1, Math.min(8, Math.floor((kmh - 30) / 39) + 1));
+  player.gear = player.speed < -0.5 ? 'R' : Math.max(1, Math.min(8, Math.floor((kmh - 20) / 40) + 1));
   if (typeof player.gear === 'number' && typeof prevGear === 'number' && player.gear > prevGear && player.speed > 25) {
     playBeep(140 + player.gear * 18, 0.045, 0.045);
   }
   player.rpm = Math.round(5200 + ((kmh % 42) / 42) * 6200 + (player.gear >= 7 ? 1400 : 0));
 
   // --- 21 AI RIVALS ---
-  const trackLenUnits = state.trackLen * 0.86; // AI pace calibrated on Lusail
   for (const ai of state.cars) {
     if (ai.isPlayer) continue;
     const pt = sampleTrack(ai.u);
-    const cornerSlow = 1 - pt.curv * 0.52;
-    const desiredSpeed = ai.targetPace * cornerSlow;
-    ai.speed += (desiredSpeed - ai.speed) * Math.min(1, dt * 3.8);
-    ai.brake = desiredSpeed < ai.speed - 4 ? 1 : 0;
-    ai.drs = pt.curv < 0.08 && ai.speed > 76;
+    const desiredSpeed = profileSpeed(ai.u + 4 / state.trackLen) * ai.targetPace * (state.theme === 'storm' ? 0.86 : 1);
+    if (desiredSpeed > ai.speed) ai.speed += Math.min(desiredSpeed - ai.speed, 13 * Math.max(0.1, 1 - (ai.speed / 92) ** 2) * dt);
+    else ai.speed = Math.max(desiredSpeed, ai.speed - 46 * dt);
+    ai.brake = desiredSpeed < ai.speed - 1.5 ? 1 : 0;
+    ai.drs = pt.curv < 0.08 && ai.speed > 72;
 
-    const du = (ai.speed * dt) / trackLenUnits;
+    const du = (ai.speed * dt) / state.trackLen;
     const oldU = ai.u;
     ai.u = (ai.u + du) % 1;
     if (oldU > 0.85 && ai.u < 0.15) {
@@ -3560,7 +3674,7 @@ function drawOverlayLabels() {
   const p = state.player;
 
   // High-Speed Radial Speed Lines (>260 km/h or DRS Boost)
-  const kmh = Math.abs(p.speed) * 3.32;
+  const kmh = Math.abs(p.speed) * 3.6;
   if (kmh > 255 || p.drs) {
     const intensity = Math.min(1, (kmh - 245) / 85 + (p.drs ? 0.35 : 0));
     const cx = w / 2, cy = h / 2;
@@ -3684,7 +3798,7 @@ function renderHud() {
   $('hudLap').textContent = Math.min(TOTAL_LAPS, p.lap);
   $('hudTime').textContent = formatTime(state.raceTime);
 
-  const kmh = Math.round(Math.abs(p.speed) * 3.32);
+  const kmh = Math.round(Math.abs(p.speed) * 3.6);
   $('hudSpeed').textContent = kmh;
   $('hudGear').textContent = p.gear;
 
@@ -4036,7 +4150,7 @@ async function boot() {
     }
     for (let i = 0; i < (Number.isNaN(startU) ? 120 : 30); i++) stepGame(0.04);
   }
-  if (params.get('debug') === '1') window.__dbg = { scene, state, camera, THREE };
+  if (params.get('debug') === '1') window.__dbg = { scene, state, camera, THREE, step: stepGame, profileSpeed };
 
   requestAnimationFrame(loop);
 }
