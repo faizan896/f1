@@ -3573,12 +3573,15 @@ function setupRaceGrid() {
   resetRaceEngineer();
   state.camYaw = null;
   clearSkids();
+  ghostReset();
   setStrategy('balanced', true);
   syncAllMeshes(0.016);
 }
 
 let countdownTimers = [];
-function startCountdown() {
+function startCountdown(season = false) {
+  if (season !== true) state.seasonRace = false;
+  $('finishRewards').classList.add('hidden');
   countdownTimers.forEach(clearTimeout);
   countdownTimers = [];
   if (state.camMode === 'photo') setCamMode(state.prevCam || 'chase');
@@ -3793,7 +3796,7 @@ function tyreGrip(p) {
 function updateTyres(p, dt, lateral, braking) {
   const base = (0.18 + Math.min(1, Math.abs(p.speed) / 90) * 0.22) * (p.isPlayer ? 0.36 : 0.3);
   const stress = 1 + lateral * 1.6 + (braking ? 0.5 : 0);
-  const strat = p.isPlayer ? STRAT[state.strategy].wear : 1;
+  const strat = p.isPlayer ? STRAT[state.strategy].wear * upFx().wear : 1;
   const manage = !p.isPlayer && (p.tyre ?? 100) < 25 ? 0.4 : 1;
   p.tyre = Math.max(0, (p.tyre ?? 100) - manage * base * stress * strat * (TYRE_LIFE[p.compound] || 1) * (p.persona ? p.persona.wear : 1) * dt);
 }
@@ -4119,7 +4122,7 @@ function stepCarPhysics(p, dt, c) {
     } else if (u > 1) {
       Fx = -(900 + 260 * (8 - gear)); // engine braking, stronger in low gears
     }
-    const brakeF = st.brk * CAR.brakeMax;
+    const brakeF = st.brk * CAR.brakeMax * (c.brakeMul || 1);
     const rearCap = mu * Fzr * 1.04;
     const frontCap = mu * Fzf;
     // Grip left for braking/traction once this axle's cornering load is served (friction circle)
@@ -4293,6 +4296,7 @@ function stepGame(dt) {
 
   state.raceTime += dt;
   const player = state.player;
+  const upg = upFx();
 
   // --- PLAYER DRIVING PHYSICS ---
   const nearest = findNearestTrackPoint(player.wx, player.wz, player.hintIdx);
@@ -4323,7 +4327,7 @@ function stepGame(dt) {
   const boosting = input.boost && player.ers > 2 && (input.gas || (input.gasAxis || 0) > 0.5 || state.autopilot) && player.speed > 25;
   player.drs = boosting;
   if (boosting) player.ers = Math.max(0, player.ers - dt * 28);
-  else player.ers = Math.min(100, player.ers + dt * (input.brake ? 16 : 6.5));
+  else player.ers = Math.min(100, player.ers + dt * (input.brake ? 16 : 6.5) * upg.ers);
 
   const isWet = state.theme === 'storm';
   const wetGrip = (isWet ? 0.84 : 1.0) * tyreGrip(player);
@@ -4363,14 +4367,15 @@ function stepGame(dt) {
     reverse: brk > 0.5 && player.speed < 0.6 && gas < 0.1 && !autoBrake,
     steer: player.steerIn,
     ers: boosting,
-    grip: wetGrip,
+    grip: wetGrip * upg.grip,
+    brakeMul: upg.brake,
     surface: offTrack ? 0.55 : onKerb ? 0.92 : 1,
     // Dirty air: following closely costs front downforce; the tow cuts drag
-    aero: inSlipstream ? 0.82 : 1,
+    aero: (inSlipstream ? 0.82 : 1) * upg.aero,
     aeroLat: inSlipstream ? 0.93 : 1,
     drag: (inSlipstream ? 0.78 : 1) * (boosting ? 0.88 : 1),
     roll: offTrack ? 260 : 18,
-    power: strat.accel * (isWet ? 0.92 : 1),
+    power: strat.accel * (isWet ? 0.92 : 1) * upg.power,
     cap: pitStage ? PIT_SPEED : (player.speed > 0 ? 88 * strat.pace + 8 : null),
     forceAssist: state.autopilot,
     onShift: (g, up) => { if (up && player.speed > 25) playBeep(140 + g * 18, 0.045, 0.045); }
@@ -4419,6 +4424,7 @@ function stepGame(dt) {
     if (player.totalProgress >= 0) {
       const lapTime = state.raceTime - state.lapStartTime;
       if (lapTime > 12) {
+        ghostLapDone(lapTime);
         if (!state.bestLap || lapTime < state.bestLap) {
           state.bestLap = lapTime;
           $('hudBest').textContent = formatTime(state.bestLap);
@@ -4581,6 +4587,8 @@ function stepGame(dt) {
     }
   }
 
+  ghostRecord(player);
+  ghostUpdate();
   syncAllMeshes(dt);
   updateCamera(dt);
   updateEngineAudio(player);
@@ -4992,6 +5000,232 @@ function updateCamera(dt) {
   sunLight.position.set(p.wx + state.sunOffset.x, py + state.sunOffset.y, p.wz + state.sunOffset.z);
 }
 
+/* ===================== M5: CAREER, SEASON, UPGRADES & GHOSTS ===================== */
+const SEASON_ROUNDS = ['suzuka', 'monaco', 'monza', 'lusail']; // real calendar order
+const POINTS = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1];
+const UPGRADES = {
+  aero: { name: 'AERO', what: 'More downforce in corners' },
+  engine: { name: 'ENGINE & ERS', what: 'More power, faster ERS recharge' },
+  brakes: { name: 'BRAKES', what: 'Stronger braking' },
+  tyres: { name: 'TYRES', what: 'More grip, slower wear' }
+};
+const UPG_MAX = 5;
+const upgCost = (lvl) => 120 + lvl * 90;
+const CAREER_KEY = 'apexCareer';
+const career = (() => {
+  const base = { credits: 150, up: { aero: 0, engine: 0, brakes: 0, tyres: 0 }, season: null, ghost: true };
+  try { return Object.assign(base, JSON.parse(localStorage.getItem(CAREER_KEY) || '{}')); } catch (e) { return base; }
+})();
+function saveCareer() {
+  try { localStorage.setItem(CAREER_KEY, JSON.stringify(career)); } catch (e) { /* private mode */ }
+}
+// Physics multipliers from purchased upgrades (player car only)
+function upFx() {
+  const u = career.up;
+  return {
+    aero: 1 + 0.045 * u.aero,
+    power: 1 + 0.02 * u.engine,
+    ers: 1 + 0.12 * u.engine,
+    brake: 1 + 0.06 * u.brakes,
+    grip: 1 + 0.008 * u.tyres,
+    wear: 1 - 0.09 * u.tyres
+  };
+}
+
+function newSeason() {
+  career.season = { round: 0, pts: {}, results: [] };
+  saveCareer();
+}
+function seasonStandings() {
+  const ss = career.season;
+  const rows = new Map();
+  const add = (code, color) => { if (!rows.has(code)) rows.set(code, { code, color, pts: (ss && ss.pts[code]) || 0 }); };
+  add('YOU', state.playerTeam.color);
+  for (const c of state.cars) add(c.code, c.color);
+  if (ss) for (const code of Object.keys(ss.pts)) add(code, '#888888');
+  return [...rows.values()].sort((a, b) => b.pts - a.pts || (a.code === 'YOU' ? -1 : b.code === 'YOU' ? 1 : 0));
+}
+
+function renderMenuCareer() {
+  $('menuCredits').textContent = `${career.credits} CR`;
+  // Season tab
+  const ss = career.season;
+  const rnd = ss ? ss.round : 0;
+  const done = ss && rnd >= SEASON_ROUNDS.length;
+  $('seasonStatus').textContent = !ss ? 'NO SEASON STARTED' : done ? 'SEASON COMPLETE' : `ROUND ${rnd + 1} / ${SEASON_ROUNDS.length} · ${CIRCUITS[SEASON_ROUNDS[rnd]].gp}`;
+  $('seasonCal').innerHTML = SEASON_ROUNDS.map((slug, i) => {
+    const r = ss && ss.results[i];
+    const cls = r ? 'done' : (ss && i === rnd) || (!ss && i === 0) ? 'next' : '';
+    return `<div class="cal-item ${cls}"><strong>R${i + 1} ${CIRCUITS[slug].name}</strong><span>${r ? `P${r.pos} · +${r.pts} PTS` : i === rnd ? 'NEXT' : '—'}</span></div>`;
+  }).join('');
+  $('standingsList').innerHTML = seasonStandings().map((r, i) =>
+    `<div class="st-row ${r.code === 'YOU' ? 'you' : ''}"><span>${i + 1}</span><span class="st-bar" style="background:${r.color}"></span><span>${r.code === 'YOU' ? 'YOU · ' + state.playerTeam.name : r.code}</span><span class="st-pts">${r.pts}</span></div>`).join('');
+  const btn = $('btnStartSeason');
+  btn.textContent = !ss || done ? 'START SEASON' : `SEASON R${rnd + 1}`;
+  // Garage tab
+  $('garageGrid').innerHTML = Object.entries(UPGRADES).map(([k, u]) => {
+    const lvl = career.up[k];
+    const cost = upgCost(lvl);
+    const maxed = lvl >= UPG_MAX;
+    return `<div class="upg-card"><div class="upg-top"><strong>${u.name}</strong><span>LV ${lvl}/${UPG_MAX}</span></div>
+      <div class="upg-pips">${Array.from({ length: UPG_MAX }, (_, i) => `<i class="${i < lvl ? 'on' : ''}"></i>`).join('')}</div>
+      <span style="font-size:10px;color:var(--ink-2)">${u.what}</span>
+      <button class="upg-btn" data-upg="${k}" ${maxed || career.credits < cost ? 'disabled' : ''}>${maxed ? 'MAXED' : `UPGRADE · ${cost} CR`}</button></div>`;
+  }).join('');
+  $('ghostList').innerHTML = Object.keys(CIRCUITS).map((slug) => {
+    const g = loadGhost(slug);
+    return `<div class="ghost-item">${CIRCUITS[slug].name}<span>${g ? formatTime(g.t) : '--:--.---'}</span></div>`;
+  }).join('');
+  $('btnGhostToggle').textContent = career.ghost ? 'GHOST ON' : 'GHOST OFF';
+  $('btnGhostToggle').classList.toggle('active', career.ghost);
+}
+
+function buyUpgrade(k) {
+  const lvl = career.up[k];
+  const cost = upgCost(lvl);
+  if (lvl >= UPG_MAX || career.credits < cost) return;
+  career.credits -= cost;
+  career.up[k] = lvl + 1;
+  saveCareer();
+  playBeep(990, 0.12, 0.12);
+  renderMenuCareer();
+}
+
+async function startSeasonRound() {
+  if (!career.season || career.season.round >= SEASON_ROUNDS.length) newSeason();
+  const slug = SEASON_ROUNDS[career.season.round];
+  state.seasonRace = true;
+  if (state.circuit !== slug) await loadCircuit(slug);
+  startCountdown(true);
+}
+
+// Award points, credits and season progress once the chequered flag falls
+function settleRace() {
+  const order = [...state.cars].sort((a, b) => a.pos - b.pos);
+  const pos = state.player.pos;
+  const pb = state.ghostNewPb;
+  let pts = 0;
+  const lines = [];
+  if (state.seasonRace && career.season) {
+    const ss = career.season;
+    order.forEach((c, i) => { if (i < POINTS.length) ss.pts[c.code] = (ss.pts[c.code] || 0) + POINTS[i]; });
+    pts = pos <= POINTS.length ? POINTS[pos - 1] : 0;
+    ss.results[ss.round] = { pos, pts, circuit: state.circuit };
+    ss.round++;
+    lines.push(`<span>SEASON · <strong>+${pts} PTS</strong></span>`);
+  }
+  const credits = 40 + Math.max(0, 23 - pos) * 9 + pts * 4 + (pb ? 30 : 0) + Math.max(0, state.gridPos - pos) * 6;
+  career.credits += credits;
+  saveCareer();
+  lines.push(`<span>EARNED · <strong>+${credits} CR</strong></span>`);
+  if (pb) lines.push(`<span><strong>NEW PERSONAL BEST</strong></span>`);
+  $('finishRewards').innerHTML = lines.join('');
+  $('finishRewards').classList.remove('hidden');
+
+  const ss = career.season;
+  const inSeason = state.seasonRace && ss;
+  $('btnNextRound').classList.toggle('hidden', !inSeason);
+  $('btnPlayAgain').classList.toggle('hidden', !!inSeason);
+  if (inSeason) {
+    const done = ss.round >= SEASON_ROUNDS.length;
+    const table = seasonStandings();
+    const champPos = table.findIndex((r) => r.code === 'YOU') + 1;
+    if (done) {
+      $('btnNextRound').textContent = 'SEASON STANDINGS';
+      $('finishRewards').insertAdjacentHTML('beforeend', `<span style="width:100%">${champPos === 1 ? '<strong>WORLD CHAMPION!</strong>' : `CHAMPIONSHIP · <strong>P${champPos}</strong>`} · ${table[0].code === 'YOU' ? '' : 'Champion: ' + table[0].code + ' · '}${table.find((r) => r.code === 'YOU').pts} PTS</span>`);
+    } else {
+      $('btnNextRound').textContent = `NEXT · ${CIRCUITS[SEASON_ROUNDS[ss.round]].name}`;
+      $('finishRewards').insertAdjacentHTML('beforeend', `<span style="width:100%">CHAMPIONSHIP · <strong>P${champPos}</strong> · ${table.find((r) => r.code === 'YOU').pts} PTS · LEADER ${table[0].code} ${table[0].pts}</span>`);
+    }
+  }
+}
+
+/* Ghost laps: record the player every 0.1 s, keep the best lap per circuit, replay it as a translucent car */
+const GHOST_DT = 0.1;
+const ghost = { rec: [], nextT: 0, best: null, mesh: null, circuit: null };
+function loadGhost(slug) {
+  try { return JSON.parse(localStorage.getItem('apexGhost_' + slug) || 'null'); } catch (e) { return null; }
+}
+function ghostReset() {
+  ghost.rec = [];
+  ghost.nextT = 0;
+  ghost.best = loadGhost(state.circuit);
+  state.ghostNewPb = false;
+  if (!ghost.mesh) {
+    const g = { id: 'GHOST', color: '#7dd3fc', compound: 'S', isPlayer: false };
+    createF1CarMesh(g);
+    const entry = carMeshes.get('GHOST');
+    carMeshes.delete('GHOST');
+    const mat = new THREE.MeshBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.28, depthWrite: false });
+    const hulls = new Set();
+    entry.group.traverse((o) => { if (outlineMeshes.includes(o)) hulls.add(o); });
+    outlineMeshes = outlineMeshes.filter((o) => !hulls.has(o));
+    entry.group.traverse((o) => {
+      if (hulls.has(o)) o.visible = false;
+      else if (o.isMesh || o.isSprite) { o.material = mat; o.castShadow = false; o.receiveShadow = false; }
+    });
+    ghost.mesh = entry.group;
+  }
+  if (ghost.mesh.parent !== scene) scene.add(ghost.mesh);
+  ghost.mesh.visible = false;
+}
+function lapProgress(p, lapT) {
+  // Lap 1 starts behind the line, so the first metres read as a little below zero
+  return p.u > 0.8 && lapT < 15 ? p.u - 1 : p.u;
+}
+function ghostRecord(p) {
+  const lapT = state.raceTime - state.lapStartTime;
+  if (lapT < ghost.nextT) return;
+  ghost.nextT += GHOST_DT * Math.max(1, Math.ceil((lapT - ghost.nextT) / GHOST_DT + 1e-6));
+  ghost.rec.push([+lapT.toFixed(2), +lapProgress(p, lapT).toFixed(5), +p.wx.toFixed(2), +(p.y || 0).toFixed(2), +p.wz.toFixed(2), +p.heading.toFixed(3)]);
+}
+function ghostLapDone(lapTime) {
+  const best = ghost.best;
+  if (ghost.rec.length > 20 && (!best || lapTime < best.t)) {
+    ghost.best = { t: lapTime, s: ghost.rec };
+    state.ghostNewPb = true;
+    try { localStorage.setItem('apexGhost_' + state.circuit, JSON.stringify(ghost.best)); } catch (e) { /* quota */ }
+    if (best) showBanner(`NEW PERSONAL BEST ${formatTime(lapTime)}`, 1800);
+  }
+  ghost.rec = [];
+  ghost.nextT = 0;
+}
+function ghostUpdate() {
+  const p = state.player;
+  const g = ghost.best;
+  const show = career.ghost && g && g.s && state.phase === 'racing' && !(state.pit && state.pit.stage);
+  if (ghost.mesh) ghost.mesh.visible = false;
+  $('hudDeltaBlock').classList.toggle('hidden', !show);
+  if (!show) return;
+  const s = g.s;
+  const lapT = state.raceTime - state.lapStartTime;
+  let k = 0, kh = s.length - 1;
+  while (kh - k > 1) { const m = (k + kh) >> 1; if (s[m][0] <= lapT) k = m; else kh = m; }
+  if (lapT <= s[s.length - 1][0] && ghost.mesh) {
+    const a = s[k], b = s[Math.min(s.length - 1, k + 1)];
+    const f = b[0] > a[0] ? Math.max(0, Math.min(1, (lapT - a[0]) / (b[0] - a[0]))) : 0;
+    let dh = b[5] - a[5];
+    while (dh > Math.PI) dh -= Math.PI * 2;
+    while (dh < -Math.PI) dh += Math.PI * 2;
+    ghost.mesh.position.set(a[2] + (b[2] - a[2]) * f, a[3] + (b[3] - a[3]) * f + 0.04, a[4] + (b[4] - a[4]) * f);
+    ghost.mesh.rotation.y = a[5] + dh * f;
+    // Fade out when it overlaps your own car
+    const dist = Math.hypot(ghost.mesh.position.x - p.wx, ghost.mesh.position.z - p.wz);
+    ghost.mesh.visible = dist > 3.2;
+  }
+  // Live delta: time the ghost took to reach the same point on the lap
+  const prog = lapProgress(p, lapT);
+  let lo = 0, hi = s.length - 1;
+  if (prog <= s[0][1]) { $('hudDelta').textContent = '+0.000'; return; }
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (s[m][1] < prog) lo = m; else hi = m; }
+  const span = s[hi][1] - s[lo][1];
+  const gt = s[lo][0] + (span > 0 ? (prog - s[lo][1]) / span : 0) * (s[hi][0] - s[lo][0]);
+  const d = lapT - gt;
+  const el = $('hudDelta');
+  el.textContent = (d >= 0 ? '+' : '−') + Math.abs(d).toFixed(3);
+  el.className = 'delta-val ' + (d < 0 ? 'ahead' : 'behind');
+}
+
 function finishRace() {
   state.phase = 'finished';
   renderHud();
@@ -5000,6 +5234,7 @@ function finishRace() {
   $('finBest').textContent = state.bestLap ? formatTime(state.bestLap) : formatTime(state.raceTime / TOTAL_LAPS);
   $('finTop').textContent = `${state.topSpeed} KM/H`;
   buildFinishBanter();
+  settleRace();
   radio.queue = [];
   radio.cur = null;
   radio.choice = null;
@@ -5331,6 +5566,7 @@ function bindEvents() {
     $('finishModal').classList.add('hidden');
     $('startLights').classList.add('hidden');
     $('startModal').classList.remove('hidden');
+    renderMenuCareer();
   });
   $('circuitGrid').addEventListener('click', async (e) => {
     const btn = e.target.closest('.circuit-opt');
@@ -5358,8 +5594,37 @@ function bindEvents() {
     btn.classList.add('active');
     applyTheme(btn.dataset.theme);
   });
-  $('btnStartRace').addEventListener('click', startCountdown);
-  $('btnPlayAgain').addEventListener('click', startCountdown);
+  $('btnStartRace').addEventListener('click', () => startCountdown(false));
+  $('btnPlayAgain').addEventListener('click', () => startCountdown(false));
+  $('btnStartSeason').addEventListener('click', startSeasonRound);
+  $('btnNextRound').addEventListener('click', () => {
+    if (career.season && career.season.round < SEASON_ROUNDS.length) startSeasonRound();
+    else {
+      state.phase = 'menu';
+      $('finishModal').classList.add('hidden');
+      $('startModal').classList.remove('hidden');
+      setMenuTab('season');
+    }
+  });
+  $('btnResetSeason').addEventListener('click', () => { newSeason(); renderMenuCareer(); });
+  $('garageGrid').addEventListener('click', (e) => {
+    const b = e.target.closest('.upg-btn');
+    if (b) buyUpgrade(b.dataset.upg);
+  });
+  $('btnGhostToggle').addEventListener('click', () => {
+    career.ghost = !career.ghost;
+    saveCareer();
+    renderMenuCareer();
+  });
+  const setMenuTab = (t) => {
+    $('menuTabs').querySelectorAll('.menu-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
+    ['race', 'season', 'garage'].forEach((id) => $('tab' + id[0].toUpperCase() + id.slice(1)).classList.toggle('hidden', id !== t));
+    renderMenuCareer();
+  };
+  $('menuTabs').addEventListener('click', (e) => {
+    const b = e.target.closest('.menu-tab');
+    if (b) setMenuTab(b.dataset.tab);
+  });
 }
 
 function setCamMode(mode) {
@@ -5588,8 +5853,9 @@ async function boot() {
     }
     for (let i = 0; i < (Number.isNaN(startU) ? 120 : 30); i++) stepGame(0.04);
   }
-  if (params.get('debug') === '1') window.__dbg = { scene, state, camera, THREE, input, step: stepGame, profileSpeed, sampleTrack, assists };
+  if (params.get('debug') === '1') window.__dbg = { scene, state, camera, THREE, input, step: stepGame, profileSpeed, sampleTrack, assists, career, ghost, startSeasonRound, buyUpgrade, renderMenuCareer };
 
+  renderMenuCareer();
   requestAnimationFrame(loop);
 }
 

@@ -25,6 +25,9 @@
     <canvas id="overlayCanvas"></canvas>
   </div>
 
+  <!-- TOP-CENTRE: LIVE DELTA TO PERSONAL-BEST GHOST -->
+  <div class="delta-chip hidden" id="hudDeltaBlock"><span class="pos-lbl">VS PB GHOST</span><span class="delta-val" id="hudDelta">+0.000</span></div>
+
   <!-- TOP-LEFT HUD: POSITION, LAP, TIMER & COMPACT LIVE TOWER -->
   <div class="hud-tl" id="hudTL">
     <div class="race-pill">
@@ -157,8 +160,21 @@
   <div class="modal-backdrop" id="startModal">
     <div class="modal-card">
       <div class="brand-kicker" id="modalKicker">OPEN-SOURCE 3D WEBGL RACER · LUSAIL GP</div>
-      <h1 class="brand-title">APEX <span>F1</span></h1>
-      <p class="brand-sub">Real OpenF1 GPS circuits · 21 AI rivals · Day · Sunset · Night · Storm</p>
+      <div class="modal-head">
+        <div>
+          <h1 class="brand-title">APEX <span>F1</span></h1>
+          <p class="brand-sub">Real OpenF1 GPS circuits · 21 AI rivals · Season · Upgrades · Ghosts</p>
+        </div>
+        <div class="cr-pill" id="menuCredits">0 CR</div>
+      </div>
+
+      <div class="menu-tabs" id="menuTabs">
+        <button class="menu-tab active" data-tab="race">RACE</button>
+        <button class="menu-tab" data-tab="season">SEASON</button>
+        <button class="menu-tab" data-tab="garage">GARAGE</button>
+      </div>
+
+      <div class="tab-panel" id="tabRace">
 
       <div class="picker-label">SELECT CIRCUIT BIOME</div>
       <div class="circuit-grid" id="circuitGrid">
@@ -220,8 +236,31 @@
         <button class="mode-opt assist-opt" data-assist="brake">BRAKING</button>
         <button class="mode-opt assist-opt active" data-assist="autoGear">AUTO GEARS</button>
       </div>
+      </div>
 
-      <button class="cta-race" id="btnStartRace">START 3-LAP GRAND PRIX</button>
+      <div class="tab-panel hidden" id="tabSeason">
+        <div class="season-bar">
+          <span id="seasonStatus">ROUND 1 / 4 · LUSAIL</span>
+          <button class="mini-btn" id="btnResetSeason">NEW SEASON</button>
+        </div>
+        <div class="season-cal" id="seasonCal"></div>
+        <div class="picker-label">CHAMPIONSHIP STANDINGS</div>
+        <div class="standings-list" id="standingsList"></div>
+      </div>
+
+      <div class="tab-panel hidden" id="tabGarage">
+        <div class="garage-grid" id="garageGrid"></div>
+        <div class="picker-label">PERSONAL BEST GHOSTS</div>
+        <div class="ghost-row">
+          <div class="ghost-list" id="ghostList"></div>
+          <button class="mode-opt active" id="btnGhostToggle">GHOST ON</button>
+        </div>
+      </div>
+
+      <div class="cta-row">
+        <button class="cta-race" id="btnStartRace">START 3-LAP GRAND PRIX</button>
+        <button class="cta-season" id="btnStartSeason">SEASON R1</button>
+      </div>
       <div class="modal-keys">WASD / Arrows drive · Space DRS/ERS · Q/E paddles · G auto gears · Gamepad &amp; touch ready<br>Track data: OpenF1 · Buildings &amp; streets: © OpenStreetMap contributors (ODbL)</div>
     </div>
   </div>
@@ -236,8 +275,12 @@
         <div class="f-stat"><span>BEST LAP</span><strong id="finBest">0:51.882</strong></div>
         <div class="f-stat"><span>TOP SPEED</span><strong id="finTop">334 KM/H</strong></div>
       </div>
+      <div class="finish-rewards hidden" id="finishRewards"></div>
       <div class="finish-banter" id="finishBanter"></div>
-      <button class="cta-race" id="btnPlayAgain">RACE AGAIN</button>
+      <div class="cta-row">
+        <button class="cta-race" id="btnPlayAgain">RACE AGAIN</button>
+        <button class="cta-season hidden" id="btnNextRound">NEXT ROUND</button>
+      </div>
     </div>
   </div>
 
