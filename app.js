@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/OrbitControls.js';
 
 /* ============================================================================
    APEX F1 // Milestone 1: Playable 3D Browser F1 Game on Lusail Circuit
@@ -38,7 +39,7 @@ const input = {
 const state = {
   phase: 'menu',       // 'menu' | 'countdown' | 'racing' | 'finished'
   theme: 'day',        // 'day' | 'sunset' | 'night' | 'storm'
-  camMode: 'chase',    // 'chase' | 'onboard' | 'heli'
+  camMode: 'chase',    // chase | cockpit | onboard (T-cam) | wing | rear | tv | heli | photo
   audioOn: true,
   playerTeam: { code: 'YOU', color: '#F47600', name: 'McLaren' },
   trackPts: [],
@@ -687,6 +688,7 @@ function buildWorldForCircuit() {
   buildTracksideLandmarks();
   buildBiome(CIRCUITS[state.circuit].biome);
   buildTvHelicopter();
+  buildTvStations();
 
   outlineMeshes = outlineMeshes.filter((m) => {
     let o = m;
@@ -3031,15 +3033,16 @@ function createF1CarMesh(car) {
   const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 10), new THREE.MeshToonMaterial({ color: car.isPlayer ? 0xfef08a : 0xf8fafc, gradientMap: toonGradientMap }));
   helmet.position.set(0, 0.92, 0.12);
   group.add(helmet);
-  addFixed(new THREE.BoxGeometry(0.34, 0.08, 0.04), blackMat, [0, 0.94, 0.32]);
+  const visor = addFixed(new THREE.BoxGeometry(0.34, 0.08, 0.04), blackMat, [0, 0.94, 0.32]);
   const haloHoop = addPart(new THREE.TorusGeometry(0.32, 0.045, 6, 16, Math.PI), [0, 0.94, 0.3], [Math.PI / 2 - 0.22, 0, 0], true, 1.15, false);
-  addPart(new THREE.BoxGeometry(0.06, 0.24, 0.06), [0, 0.87, 0.6], [-0.35, 0, 0], true, 0, false);
+  const haloPillar = addPart(new THREE.BoxGeometry(0.06, 0.24, 0.06), [0, 0.87, 0.6], [-0.35, 0, 0], true, 0, false);
+  const cockpitHide = [helmet, visor, haloHoop, haloPillar];
   addPart(new THREE.BoxGeometry(0.4, 0.06, 0.12), [0, 1.27, -0.3], null, true, 0, false);
 
   // Mirrors on stalks
   for (const sx of [-1, 1]) {
-    addPart(new THREE.BoxGeometry(0.2, 0.1, 0.06), [sx * 0.5, 0.88, 0.78], null, false, 0, false);
-    addPart(new THREE.BoxGeometry(0.18, 0.03, 0.03), [sx * 0.38, 0.84, 0.78], null, true, 0, false);
+    cockpitHide.push(addPart(new THREE.BoxGeometry(0.2, 0.1, 0.06), [sx * 0.5, 0.88, 0.78], null, false, 0, false));
+    cockpitHide.push(addPart(new THREE.BoxGeometry(0.18, 0.03, 0.03), [sx * 0.38, 0.84, 0.78], null, true, 0, false));
   }
 
   // Rear wing: endplates, main plane, DRS flap, swan-neck pylon & beam wing
@@ -3129,7 +3132,7 @@ function createF1CarMesh(car) {
   scene.add(group);
   carMeshes.set(car.id, {
     group, bodyParts, carbonParts, bodyMatNight, bodyMatToon, carbonMatNight, carbonMatToon,
-    drsFlap, drsMat, brakeMat, wheels, frontPivots, discMat, exhaustMat, brakeHeat: 0
+    drsFlap, drsMat, brakeMat, wheels, frontPivots, discMat, exhaustMat, brakeHeat: 0, cockpitHide
   });
 }
 
@@ -3851,6 +3854,247 @@ function syncAllMeshes(dt) {
   updateSmoke(dt);
 }
 
+/* ===================== 5B. ONBOARD CAMERAS, COCKPIT, TV STATIONS ===================== */
+// Car-local mounts (+z is forward, the camera looks down its own -z so yaw PI faces forward)
+const CAR_MOUNTS = {
+  cockpit: { pos: [0, 0.98, 0.1], pitch: -0.05, yaw: Math.PI },
+  onboard: { pos: [0, 1.66, -0.45], pitch: -0.11, yaw: Math.PI },
+  wing: { pos: [0, 0.74, 2.12], pitch: -0.05, yaw: Math.PI },
+  rear: { pos: [0, 1.46, -0.12], pitch: -0.09, yaw: 0 }
+};
+const _camV = new THREE.Vector3(), _camQ = new THREE.Quaternion(), _camE = new THREE.Euler();
+let photoControls = null;
+let tvStations = [];
+let rig = null;
+
+function setCockpitHidden(hide) {
+  const entry = state.player && carMeshes.get(state.player.id);
+  if (!entry || entry.cockpitHidden === hide) return;
+  entry.cockpitHidden = hide;
+  for (const m of entry.cockpitHide) m.visible = !hide;
+}
+
+// Trackside broadcast cameras on scaffold towers, on the outside of corners where possible
+function buildTvStations() {
+  tvStations = [];
+  const L = state.trackLen;
+  const spacing = 230;
+  const rnd = seededRand(0.913);
+  for (let s = 60; s < L - 40; s += spacing * (0.8 + rnd() * 0.4)) {
+    const p = sampleTrack(s / L);
+    const outside = -(Math.sign(p.kWide || p.kc || 1) || 1);
+    for (const side of [outside, -outside]) {
+      const off = TRACK_HALF_W + 15 + rnd() * 8;
+      const x = p.x + p.nx * side * off, z = p.z + p.nz * side * off;
+      if (!isClearOfTrack(x, z, TRACK_HALF_W + 11) || isInsideBuilding(x, z, 3)) continue;
+      tvStations.push({ s, x, z, h: 5.5 + rnd() * 5, ground: p.y || 0 });
+      break;
+    }
+  }
+  tvStations.forEach((t) => { t.y = t.ground + t.h + 1.6; });
+  const scaffMat = new THREE.MeshToonMaterial({ color: 0x9ca3af, gradientMap: toonGradientMap });
+  const deckMat = new THREE.MeshToonMaterial({ color: 0x1f2937, gradientMap: toonGradientMap });
+  const camMat = new THREE.MeshToonMaterial({ color: 0x111827, gradientMap: toonGradientMap });
+  const opMat = new THREE.MeshToonMaterial({ color: 0xf97316, gradientMap: toonGradientMap });
+  nightDimMats.push(scaffMat, deckMat, camMat, opMat);
+  addInstanced(new THREE.BoxGeometry(1, 1, 1), scaffMat, tvStations, (d, t) => { d.position.set(t.x, t.ground + t.h / 2, t.z); d.rotation.set(0, 0, 0); d.scale.set(1.8, t.h, 1.8); });
+  addInstanced(new THREE.BoxGeometry(2.6, 0.2, 2.6), deckMat, tvStations, (d, t) => { d.position.set(t.x, t.ground + t.h + 0.1, t.z); d.rotation.set(0, 0, 0); d.scale.setScalar(1); });
+  addInstanced(new THREE.BoxGeometry(0.4, 0.4, 0.9), camMat, tvStations, (d, t) => { d.position.set(t.x, t.ground + t.h + 1.5, t.z); d.rotation.set(0, t.s, 0); d.scale.setScalar(1); });
+  addInstanced(new THREE.CapsuleGeometry(0.28, 0.9, 3, 6), opMat, tvStations, (d, t) => { d.position.set(t.x + 0.7, t.ground + t.h + 0.8, t.z); d.rotation.set(0, 0, 0); d.scale.setScalar(1); });
+}
+
+function pickTvStation(p) {
+  if (!tvStations.length) return null;
+  const L = state.trackLen, s = p.u * L;
+  const rel = (t) => { let d = t.s - s; if (d > L / 2) d -= L; if (d < -L / 2) d += L; return d; };
+  const cur = tvStations[state.tvIdx];
+  if (!cur || rel(cur) < -70 || rel(cur) > 420) {
+    let best = -1, bd = Infinity;
+    tvStations.forEach((t, i) => { const d = rel(t); if (d > -10 && d < bd) { bd = d; best = i; } });
+    if (best < 0) best = 0;
+    if (best !== state.tvIdx) state.tvCut = true;
+    state.tvIdx = best;
+  }
+  return tvStations[state.tvIdx];
+}
+
+// Driver's-eye cockpit: wheel with live display & shift lights, gloves, halo, mirrors
+function buildCockpitRig() {
+  const sceneR = new THREE.Scene();
+  const cam = new THREE.PerspectiveCamera(74, 16 / 9, 0.01, 10);
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x334155, 1.5);
+  const key = new THREE.DirectionalLight(0xffffff, 1.4);
+  key.position.set(0.4, 1, 0.3);
+  sceneR.add(hemi, key, cam);
+  const G = toonGradientMap;
+  const team = new THREE.Color(PLAYER_TEAM_COLOR());
+  const teamMat = new THREE.MeshToonMaterial({ color: team, gradientMap: G });
+  const carbon = new THREE.MeshToonMaterial({ color: 0x1e293b, gradientMap: G });
+  const rubber = new THREE.MeshToonMaterial({ color: 0x0b0d12, gradientMap: G });
+  const pad = new THREE.MeshToonMaterial({ color: 0x111827, gradientMap: G });
+  const root = new THREE.Group();
+  cam.add(root);
+  const add = (geo, mat, pos, rot, parent = root, outline = 0) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(...pos);
+    if (rot) m.rotation.set(...rot);
+    parent.add(m);
+    if (outline) addOutlineShell(m, outline);
+    return m;
+  };
+  // Cockpit rim and chassis shoulders
+  for (const sx of [-1, 1]) {
+    add(new THREE.BoxGeometry(0.2, 0.16, 1.1), teamMat, [sx * 0.4, -0.38, -0.45], [0, sx * -0.12, sx * 0.18], root, 1.03);
+    add(new THREE.BoxGeometry(0.08, 0.1, 0.7), pad, [sx * 0.27, -0.27, -0.2], [0, 0, sx * 0.3]);
+  }
+  add(new THREE.BoxGeometry(0.62, 0.1, 0.2), teamMat, [0, -0.45, -0.78], [0.2, 0, 0], root, 1.03);
+  // Halo: centre pillar up the middle and the hoop over the driver's head
+  const pillarBase = new THREE.Vector3(0, -0.3, -0.95), pillarTop = new THREE.Vector3(0, 0.25, -0.43);
+  const pillar = add(new THREE.CylinderGeometry(0.022, 0.03, pillarBase.distanceTo(pillarTop), 8), carbon, [0, 0, 0]);
+  pillar.position.copy(pillarBase).add(pillarTop).multiplyScalar(0.5);
+  pillar.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), pillarTop.clone().sub(pillarBase).normalize());
+  addOutlineShell(pillar, 1.25);
+  const hoop = add(new THREE.TorusGeometry(0.43, 0.026, 8, 28, Math.PI), carbon, [0, 0.27, 0], [-Math.PI / 2 + 0.06, 0, 0]);
+  addOutlineShell(hoop, 1.06);
+  // Mirrors (live rear view)
+  const mirrorRT = new THREE.WebGLRenderTarget(320, 120);
+  mirrorRT.texture.colorSpace = THREE.SRGBColorSpace;
+  const mirrorCam = new THREE.PerspectiveCamera(30, 320 / 120, 0.5, 900);
+  const mirrorMats = [];
+  for (const sx of [-1, 1]) {
+    add(new THREE.BoxGeometry(0.2, 0.085, 0.05), teamMat, [sx * 0.52, -0.12, -0.86], [0, sx * 0.25, 0], root, 1.05);
+    add(new THREE.BoxGeometry(0.16, 0.02, 0.02), carbon, [sx * 0.42, -0.16, -0.86], [0, 0, sx * -0.3]);
+    const g = new THREE.PlaneGeometry(0.18, 0.066);
+    const uv = g.attributes.uv;
+    // Mirror image: left mirror shows the flipped left half of the rear camera view
+    for (let i = 0; i < uv.count; i++) uv.setX(i, sx < 0 ? 1 - uv.getX(i) * 0.5 : 0.5 - uv.getX(i) * 0.5);
+    const mm = new THREE.MeshBasicMaterial({ map: mirrorRT.texture });
+    mirrorMats.push(mm);
+    add(g, mm, [sx * 0.52, -0.12, -0.834], [0, sx * 0.25, 0]);
+  }
+  // Steering wheel: tilt -> spin -> parts
+  const tilt = new THREE.Group();
+  tilt.position.set(0, -0.225, -0.42);
+  tilt.rotation.x = -0.38;
+  root.add(tilt);
+  const spin = new THREE.Group();
+  tilt.add(spin);
+  add(new THREE.BoxGeometry(0.25, 0.12, 0.03), carbon, [0, 0, 0], null, spin, 1.04);
+  add(new THREE.BoxGeometry(0.16, 0.03, 0.032), carbon, [0, 0.07, 0], null, spin);
+  for (const sx of [-1, 1]) {
+    add(new THREE.CapsuleGeometry(0.024, 0.11, 4, 8), rubber, [sx * 0.135, -0.005, 0], [0, 0, sx * -0.12], spin, 1.06);
+    add(new THREE.BoxGeometry(0.05, 0.09, 0.006), carbon, [sx * 0.085, 0.0, -0.03], null, spin); // shift paddles
+  }
+  const dispCanvas = document.createElement('canvas');
+  dispCanvas.width = 256; dispCanvas.height = 144;
+  const dispTex = new THREE.CanvasTexture(dispCanvas);
+  dispTex.colorSpace = THREE.SRGBColorSpace;
+  add(new THREE.PlaneGeometry(0.1, 0.056), new THREE.MeshBasicMaterial({ map: dispTex, toneMapped: false }), [0, 0.004, 0.0165], null, spin);
+  const btnCols = [0xef4444, 0x22c55e, 0x3b82f6, 0xfacc15, 0xf8fafc, 0xa855f7];
+  [[-0.072, 0.03], [-0.072, -0.012], [0.072, 0.03], [0.072, -0.012], [-0.06, -0.045], [0.06, -0.045]].forEach(([x, y], i) => {
+    add(new THREE.CylinderGeometry(0.008, 0.008, 0.008, 10), new THREE.MeshToonMaterial({ color: btnCols[i], gradientMap: G }), [x, y, 0.018], [Math.PI / 2, 0, 0], spin);
+  });
+  for (const sx of [-1, 1]) add(new THREE.CylinderGeometry(0.012, 0.012, 0.012, 12), new THREE.MeshToonMaterial({ color: 0x94a3b8, gradientMap: G }), [sx * 0.03, -0.045, 0.018], [Math.PI / 2, 0, 0], spin);
+  const leds = [];
+  for (let i = 0; i < 15; i++) {
+    const m = add(new THREE.BoxGeometry(0.0075, 0.006, 0.004), new THREE.MeshBasicMaterial({ color: 0x1f2937 }), [(i - 7) * 0.0095, 0.077, 0.017], null, spin);
+    leds.push(m);
+  }
+  // Gloves on the grips (spin with the wheel), forearms follow them
+  const gloveMat = new THREE.MeshToonMaterial({ color: team, gradientMap: G });
+  const suitMat = new THREE.MeshToonMaterial({ color: team.clone().multiplyScalar(0.75), gradientMap: G });
+  const gloves = [];
+  for (const sx of [-1, 1]) {
+    const gl = add(new THREE.SphereGeometry(0.042, 10, 8), gloveMat, [sx * 0.14, 0.005, 0.012], null, spin, 1.06);
+    gl.scale.set(0.95, 1.35, 0.85);
+    add(new THREE.BoxGeometry(0.03, 0.012, 0.03), new THREE.MeshToonMaterial({ color: 0xf8fafc, gradientMap: G }), [sx * 0.012, 0.012, 0.03], null, gl);
+    add(new THREE.CapsuleGeometry(0.012, 0.03, 3, 6), gloveMat, [-sx * 0.03, 0.02, 0.025], [0, 0, sx * 1.1], gl);
+    const arm = add(new THREE.CylinderGeometry(0.038, 0.05, 1, 8), suitMat, [0, 0, 0], null, root, 1.05);
+    gloves.push({ gl, arm, shoulder: new THREE.Vector3(sx * 0.3, -0.62, 0.1) });
+  }
+  rig = { scene: sceneR, cam, root, spin, leds, dispCanvas, dispTex, gloves, mirrorRT, mirrorCam, mirrorMats, hemi, key, teamMat, gloveMat, suitMat, frame: 0, dispT: 0 };
+}
+
+function PLAYER_TEAM_COLOR() {
+  return (state.player && state.player.color) || '#FF8000';
+}
+
+const _rigA = new THREE.Vector3(), _rigB = new THREE.Vector3();
+function updateCockpitRig(dt) {
+  const on = state.camMode === 'cockpit' && !state.lookBack && state.player;
+  if (!on) return;
+  if (!rig) buildCockpitRig();
+  const p = state.player;
+  const col = new THREE.Color(PLAYER_TEAM_COLOR());
+  rig.teamMat.color.copy(col); rig.gloveMat.color.copy(col); rig.suitMat.color.copy(col).multiplyScalar(0.75);
+  rig.cam.fov = camera.fov; rig.cam.aspect = camera.aspect; rig.cam.updateProjectionMatrix();
+  rig.cam.position.set(0, 0, 0); rig.cam.quaternion.identity();
+  const lightK = { day: 1, sunset: 0.8, night: 0.42, storm: 0.55 }[state.theme] ?? 1;
+  rig.hemi.intensity = 1.5 * lightK * (1 - 0.45 * dynLight.tunnel) + dynLight.flood * 0.4;
+  rig.key.intensity = 1.4 * lightK * (1 - 0.7 * dynLight.tunnel);
+  // Wheel turns ~2.4x the road-wheel angle, with a little column vibration at speed
+  const target = -(p.steerAngle || 0) * 2.4;
+  rig.spin.rotation.z += (target - rig.spin.rotation.z) * Math.min(1, dt * 18);
+  rig.root.position.y = Math.sin(performance.now() * 0.09) * 0.0012 * Math.min(1, p.speed / 60);
+  for (const g of rig.gloves) {
+    g.gl.getWorldPosition(_rigA);
+    rig.cam.worldToLocal(_rigA);
+    _rigB.copy(g.shoulder);
+    const len = _rigA.distanceTo(_rigB);
+    g.arm.scale.set(1, len, 1);
+    g.arm.position.copy(_rigA).add(_rigB).multiplyScalar(0.5);
+    g.arm.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), _rigA.clone().sub(_rigB).normalize());
+  }
+  // Shift lights: 5 green, 5 red, 5 blue
+  const lit = Math.round(Math.max(0, Math.min(15, ((p.rpm - 5200) / 7400) * 15)));
+  const flash = lit >= 15 && Math.floor(performance.now() / 70) % 2 === 0;
+  rig.leds.forEach((m, i) => {
+    const c = i < 5 ? 0x22c55e : i < 10 ? 0xef4444 : 0x3b82f6;
+    m.material.color.setHex(flash ? 0x3b82f6 : i < lit ? c : 0x1f2937);
+  });
+  rig.dispT -= dt;
+  if (rig.dispT <= 0) {
+    rig.dispT = 0.1;
+    const x = rig.dispCanvas.getContext('2d');
+    x.fillStyle = '#05070b'; x.fillRect(0, 0, 256, 144);
+    x.fillStyle = p.drs ? '#22c55e' : '#1f2937'; x.fillRect(8, 8, 60, 22);
+    x.fillStyle = p.drs ? '#05070b' : '#64748b'; x.font = '700 16px "Chakra Petch", sans-serif'; x.textAlign = 'center'; x.fillText('DRS', 38, 25);
+    x.fillStyle = '#f8fafc'; x.font = '800 78px "Chakra Petch", sans-serif'; x.fillText(String(p.gear || 'N'), 128, 98);
+    x.font = '700 30px "Chakra Petch", sans-serif'; x.textAlign = 'left';
+    x.fillText(String(Math.round(Math.abs(p.speed) * 3.6)), 10, 80);
+    x.font = '600 13px "Chakra Petch", sans-serif'; x.fillStyle = '#94a3b8'; x.fillText('KM/H', 12, 98);
+    x.textAlign = 'right'; x.fillStyle = '#facc15'; x.font = '700 22px "Chakra Petch", sans-serif';
+    x.fillText(`P${p.pos || '-'}`, 246, 80);
+    x.font = '600 13px "Chakra Petch", sans-serif'; x.fillStyle = '#94a3b8'; x.fillText(`LAP ${p.lap || 1}`, 246, 98);
+    const ers = Math.max(0, Math.min(1, (p.ers ?? 100) / 100));
+    x.fillStyle = '#1f2937'; x.fillRect(10, 118, 236, 14);
+    x.fillStyle = '#facc15'; x.fillRect(10, 118, 236 * ers, 14);
+    rig.dispTex.needsUpdate = true;
+  }
+  // Live mirrors: render the rear view every other frame
+  rig.frame++;
+  if (rig.frame % 2 === 0) {
+    const entry = carMeshes.get(p.id);
+    _camV.set(0, 1.4, -0.7);
+    entry.group.localToWorld(_camV);
+    rig.mirrorCam.position.copy(_camV);
+    rig.mirrorCam.quaternion.copy(entry.group.quaternion);
+    _camQ.setFromEuler(_camE.set(-0.07, 0, 0, 'YXZ'));
+    rig.mirrorCam.quaternion.multiply(_camQ);
+    renderer.setRenderTarget(rig.mirrorRT);
+    renderer.render(scene, rig.mirrorCam);
+    renderer.setRenderTarget(null);
+  }
+}
+
+function renderCockpitRig() {
+  if (!rig || state.camMode !== 'cockpit' || state.lookBack) return;
+  renderer.autoClear = false;
+  renderer.clearDepth();
+  renderer.render(rig.scene, rig.cam);
+  renderer.autoClear = true;
+}
+
 function updateCamera(dt) {
   const p = state.player;
   if (!p) return;
@@ -3865,11 +4109,54 @@ function updateCamera(dt) {
   // Dynamic speed FOV punch
   // Portrait phones see much less horizontally, so widen the vertical FOV to compensate
   const portrait = camera.aspect < 1 ? Math.min(1.45, 1 + (1 - camera.aspect) * 0.75) : 1;
-  const targetFov = (state.camMode === 'onboard' ? 62 : (48 + (p.speed / 105) * 9 + (p.drs ? 5 : 0))) * portrait;
-  camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 6);
+  const mode = state.lookBack && state.camMode !== 'photo' ? 'rear' : state.camMode;
+  const fixedFov = { onboard: 62, cockpit: 74, wing: 68, rear: 58 }[mode];
+  let targetFov = (fixedFov || (48 + (p.speed / 105) * 9 + (p.drs ? 5 : 0))) * portrait;
+  if (mode === 'tv') targetFov = state.tvFov || 30;
+  camera.fov += (targetFov - camera.fov) * Math.min(1, dt * (mode === 'tv' ? 3 : 6));
   camera.updateProjectionMatrix();
+  setCockpitHidden(mode === 'cockpit');
 
-  if (state.camMode === 'chase') {
+  if (mode === 'photo') {
+    if (photoControls) photoControls.update();
+    if (skyDomeMesh) skyDomeMesh.position.copy(camera.position);
+    if (horizonGroup) horizonGroup.position.set(camera.position.x, 0, camera.position.z);
+    return;
+  }
+  if (CAR_MOUNTS[mode]) {
+    // Rigidly mounted on the car, so the view pitches and rolls with the chassis like a real onboard
+    const entry = carMeshes.get(p.id);
+    entry.group.updateMatrixWorld();
+    const m = CAR_MOUNTS[mode];
+    const headX = mode === 'cockpit' ? -(p.steerAngle || 0) * Math.min(1, p.speed / 60) * 0.05 : 0;
+    _camV.set(m.pos[0] + headX + sx * 0.04, m.pos[1] + sy * 0.04, m.pos[2]);
+    entry.group.localToWorld(_camV);
+    camera.position.copy(_camV);
+    camera.quaternion.copy(entry.group.quaternion);
+    _camQ.setFromEuler(_camE.set(m.pitch, m.yaw + (mode === 'cockpit' ? (p.steerAngle || 0) * 0.12 : 0), 0, 'YXZ'));
+    camera.quaternion.multiply(_camQ);
+    camSmoothPos.copy(camera.position);
+    _camV.set(0, 0, -20).applyQuaternion(camera.quaternion).add(camera.position);
+    camSmoothLook.copy(_camV);
+    if (skyDomeMesh) skyDomeMesh.position.copy(camera.position);
+    if (horizonGroup) horizonGroup.position.set(camera.position.x, 0, camera.position.z);
+    sunLight.target.position.set(p.wx, py, p.wz);
+    sunLight.position.set(p.wx + state.sunOffset.x, py + state.sunOffset.y, p.wz + state.sunOffset.z);
+    return;
+  }
+
+  if (mode === 'tv') {
+    const st = pickTvStation(p);
+    if (st) {
+      const d = Math.hypot(st.x - p.wx, st.y - py, st.z - p.wz);
+      // Operator zooms to keep the car a constant size in frame
+      state.tvFov = Math.max(9, Math.min(55, (2 * Math.atan(9 / Math.max(1, d)) * 180) / Math.PI));
+      camSmoothPos.set(st.x, st.y, st.z);
+      _camV.set(p.wx + fx * 3, py + 0.8, p.wz + fz * 3);
+      if (state.tvCut) { camSmoothLook.copy(_camV); camera.fov = state.tvFov; state.tvCut = false; }
+      else camSmoothLook.lerp(_camV, Math.min(1, dt * 9));
+    }
+  } else if (mode === 'chase') {
     const cd = state.chaseDist || 14.5, ch = state.chaseHeight || 5.8;
     const desiredPos = new THREE.Vector3(p.wx - fx * cd + sx, py + ch + sy, p.wz - fz * cd);
     // Keep the chase cam inside the barriers through hairpins
@@ -3889,11 +4176,6 @@ function updateCamera(dt) {
     const desiredLook = new THREE.Vector3(p.wx + fx * 14, py + 1.3, p.wz + fz * 14);
     camSmoothPos.lerp(desiredPos, Math.min(1, dt * 10));
     camSmoothLook.lerp(desiredLook, Math.min(1, dt * 12));
-  } else if (state.camMode === 'onboard') {
-    const desiredPos = new THREE.Vector3(p.wx + fx * 0.9 + sx * 0.3, py + 1.55 + sy * 0.3, p.wz + fz * 0.9);
-    const desiredLook = new THREE.Vector3(p.wx + fx * 36, sampleTrack(p.u + 36 / state.trackLen).y + 1.15, p.wz + fz * 36);
-    camSmoothPos.lerp(desiredPos, Math.min(1, dt * 22));
-    camSmoothLook.lerp(desiredLook, Math.min(1, dt * 22));
   } else {
     const hh = state.heliHeight || 54;
     const desiredPos = new THREE.Vector3(p.wx - fx * hh * 0.45, py + hh, p.wz - fz * hh * 0.45);
@@ -4127,7 +4409,7 @@ function bindEvents() {
       if (e.code === 'Space') e.preventDefault();
     }
     if (e.code === 'KeyC') {
-      const seq = ['chase', 'onboard', 'heli'];
+      const seq = ['chase', 'cockpit', 'onboard', 'wing', 'tv', 'heli'];
       const next = seq[(seq.indexOf(state.camMode) + 1) % seq.length];
       setCamMode(next);
     }
@@ -4138,12 +4420,15 @@ function bindEvents() {
       showBanner(`WEATHER: ${next.toUpperCase()}`, 1100);
     }
     if (e.code === 'KeyR') resetCarToTrack();
+    if (e.code === 'KeyB') state.lookBack = true;
+    if (e.code === 'KeyP') setCamMode(state.camMode === 'photo' ? (state.prevCam || 'chase') : 'photo');
     if (e.code === 'KeyM') toggleAudio();
     if (e.code === 'Enter' && state.phase === 'menu') startCountdown();
   });
 
   window.addEventListener('keyup', (e) => {
     if (keyMap[e.code]) input[keyMap[e.code]] = false;
+    if (e.code === 'KeyB') state.lookBack = false;
   });
 
   // Mobile Touch pads
@@ -4215,6 +4500,32 @@ function bindEvents() {
 }
 
 function setCamMode(mode) {
+  if (mode === state.camMode) return;
+  if (state.camMode === 'photo') {
+    if (photoControls) { photoControls.dispose(); photoControls = null; }
+    document.body.classList.remove('photo-mode');
+  }
+  if (mode === 'photo') {
+    state.prevCam = state.camMode;
+    const p = state.player;
+    photoControls = new OrbitControls(camera, renderer.domElement);
+    photoControls.target.set(p.wx, (p.y || 0) + 0.8, p.wz);
+    photoControls.enableDamping = true;
+    photoControls.minDistance = 2.5;
+    photoControls.maxDistance = 160;
+    photoControls.maxPolarAngle = Math.PI * 0.495;
+    const entry = carMeshes.get(p.id);
+    if (entry) {
+      entry.group.updateMatrixWorld();
+      photoControls.target.copy(entry.group.localToWorld(_camV.set(0, 0.6, 0)));
+      camera.position.copy(entry.group.localToWorld(_camV.set(4.2, 2.2, 6.5)));
+    }
+    photoControls.update();
+    camera.fov = 40;
+    camera.updateProjectionMatrix();
+    document.body.classList.add('photo-mode');
+  }
+  if (mode === 'tv') { state.tvIdx = -1; }
   state.camMode = mode;
   $('camGroup').querySelectorAll('.p-btn').forEach((b) => b.classList.toggle('active', b.dataset.cam === mode));
 }
@@ -4312,7 +4623,7 @@ function renderWithHaze(tSec) {
       _hazeV.set(c.wx - fx * 2.4, (c.y || 0) + 0.9, c.wz - fz * 2.4).project(camera);
       if (_hazeV.z > 1 || Math.abs(_hazeV.x) > 1.2 || Math.abs(_hazeV.y) > 1.2) return;
       const onGas = c.isPlayer ? input.gas : (c.brake || 0) < 0.2;
-      const heat = Math.min(1, c.speed / 70) * (onGas ? 1 : 0.45) * (state.camMode === 'onboard' && c === p ? 0 : 1);
+      const heat = Math.min(1, c.speed / 70) * (onGas ? 1 : 0.45) * (CAR_MOUNTS[state.camMode] && c === p ? 0 : 1);
       spots[i].set(_hazeV.x * 0.5 + 0.5, _hazeV.y * 0.5 + 0.5, Math.min(0.09, 0.9 / Math.max(6, d)), heat);
     });
   }
@@ -4367,13 +4678,16 @@ function loop(now) {
   const dt = Math.min(0.05, (now - lastT) / 1000);
   lastT = now;
 
-  stepGame(dt);
+  if (state.camMode === 'photo') updateCamera(dt);
+  else stepGame(dt);
   if (ferrisWheel) ferrisWheel.rotation.z += dt * 0.12;
   const tSec = now / 1000;
   for (const fn of animatedProps) fn(tSec, dt);
   updateDynamicLighting(dt);
+  updateCockpitRig(dt);
   renderWithHaze(tSec);
-  drawOverlayLabels();
+  renderCockpitRig();
+  if (state.camMode !== 'photo') drawOverlayLabels();
 
   if (now - state.lastHudRender > 65) {
     state.lastHudRender = now;
@@ -4392,7 +4706,8 @@ async function boot() {
   // Optional query params for instant preview/testing (?autoplay=1&theme=night&circuit=monaco)
   const qTheme = params.get('theme');
   if (qTheme && ['day', 'sunset', 'night', 'storm', 'toon'].includes(qTheme)) applyTheme(qTheme);
-  if (params.get('cam')) setCamMode(params.get('cam'));
+  if (params.get('cam') === 'photo') setTimeout(() => setCamMode('photo'), 2500);
+  else if (params.get('cam')) setCamMode(params.get('cam'));
   if (params.get('helih')) state.heliHeight = +params.get('helih');
   if (params.get('menu')) $('btnHudMenu').click();
   if (params.get('camdist')) { state.chaseDist = +params.get('camdist'); state.chaseHeight = +(params.get('camh') || 2.2); }

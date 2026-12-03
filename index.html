@@ -60,8 +60,13 @@
     </div>
     <div class="pill-group" id="camGroup">
       <button class="p-btn active" data-cam="chase">CHASE</button>
-      <button class="p-btn" data-cam="onboard">ONBOARD</button>
+      <button class="p-btn" data-cam="cockpit">COCKPIT</button>
+      <button class="p-btn" data-cam="onboard">T-CAM</button>
+      <button class="p-btn" data-cam="wing">WING</button>
+      <button class="p-btn" data-cam="rear">REAR</button>
+      <button class="p-btn" data-cam="tv">TV</button>
       <button class="p-btn" data-cam="heli">HELI</button>
+      <button class="p-btn" data-cam="photo" title="Photo mode (P)">PHOTO</button>
     </div>
     <button class="p-btn solo" id="btnAudio" title="Toggle Engine Audio (M)">SFX ON</button>
     <button class="p-btn solo" id="btnTracks" title="Change Circuit">TRACKS</button>
@@ -105,7 +110,7 @@
       <div class="ers-track"><div class="ers-fill" id="hudErsFill"></div></div>
       <span class="ers-pct" id="hudErsPct">100%</span>
     </div>
-    <div class="controls-hint">W/↑ GAS · S/↓ BRK · A/D STEER · SPACE BOOST · C CAM · T WEATHER · R RESET</div>
+    <div class="controls-hint">W/↑ GAS · S/↓ BRK · A/D STEER · SPACE BOOST · C CAM · B LOOK BACK · P PHOTO · T WEATHER · R RESET</div>
   </div>
 
   <!-- MOBILE TOUCH CONTROLS (shown on touch/narrow viewports) -->
@@ -120,6 +125,8 @@
       <button class="t-pad gas" id="touchGas">GAS</button>
     </div>
   </div>
+
+  <div class="photo-hint" id="photoHint">PHOTO MODE · DRAG TO ORBIT · SCROLL TO ZOOM · P TO RESUME</div>
 
   <!-- START MENU OVERLAY -->
   <div class="modal-backdrop" id="startModal">

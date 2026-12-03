@@ -164,8 +164,11 @@ html, body {
   right: 20px;
   z-index: 10;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 8px;
+  max-width: calc(100vw - 360px);
 }
 
 .pill-group {
@@ -753,3 +756,16 @@ body[data-theme="sunset"] .drs-badge.active { background: #22c55e; color: #03150
 @media (max-width: 820px), (pointer: coarse) {
   .hud-tr.open { top: 116px; }
 }
+
+/* Photo mode: clear the screen except the camera picker */
+body.photo-mode .hud-tl,
+body.photo-mode .hud-bl,
+body.photo-mode .hud-br,
+body.photo-mode .touch-controls,
+body.photo-mode #overlayCanvas { display: none !important; }
+.photo-hint {
+  position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
+  font: 600 12px/1 "Chakra Petch", sans-serif; letter-spacing: 0.14em; color: #fff;
+  background: rgba(0, 0, 0, 0.55); padding: 9px 14px; border-radius: 4px; display: none; z-index: 12;
+}
+body.photo-mode .photo-hint { display: block; }
