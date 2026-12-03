@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>APEX // 3D Browser Formula 1 Racing Game</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:ital,wght@0,500;0,600;0,700;1,700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.js",
+        "three/addons/": "./vendor/"
+      }
+    }
+  </script>
+</head>
+<body data-theme="day">
+
+  <!-- FULL-SCREEN 3D WEBGL VIEWPORT -->
+  <div id="gameViewport">
+    <div id="scene3d"></div>
+    <canvas id="overlayCanvas"></canvas>
+  </div>
+
+  <!-- TOP-LEFT HUD: POSITION, LAP, TIMER & COMPACT LIVE TOWER -->
+  <div class="hud-tl" id="hudTL">
+    <div class="race-pill">
+      <div class="pos-block">
+        <span class="pos-lbl">POS</span>
+        <span class="pos-val" id="hudPos">P12</span>
+        <span class="pos-of">/22</span>
+      </div>
+      <div class="div-v"></div>
+      <div class="lap-block">
+        <span class="pos-lbl">LAP</span>
+        <span class="lap-val" id="hudLap">1</span>
+        <span class="pos-of">/3</span>
+      </div>
+      <div class="div-v"></div>
+      <div class="time-block">
+        <span class="pos-lbl">TIME</span>
+        <span class="time-val" id="hudTime">0:00.000</span>
+      </div>
+    </div>
+
+    <div class="mini-tower" id="miniTower"></div>
+  </div>
+
+  <!-- TOP-RIGHT HUD: CONTROLS -->
+  <button class="p-btn solo hud-menu-btn" id="btnHudMenu" aria-expanded="false">MENU</button>
+  <div class="hud-tr" id="hudTR">
+    <div class="pill-group" id="themeGroup">
+      <button class="p-btn active" data-theme="day">DAY</button>
+      <button class="p-btn" data-theme="sunset">SUNSET</button>
+      <button class="p-btn" data-theme="night">NIGHT</button>
+      <button class="p-btn" data-theme="storm">STORM</button>
+    </div>
+    <div class="pill-group" id="camGroup">
+      <button class="p-btn active" data-cam="chase">CHASE</button>
+      <button class="p-btn" data-cam="onboard">ONBOARD</button>
+      <button class="p-btn" data-cam="heli">HELI</button>
+    </div>
+    <button class="p-btn solo" id="btnAudio" title="Toggle Engine Audio (M)">SFX ON</button>
+    <button class="p-btn solo" id="btnTracks" title="Change Circuit">TRACKS</button>
+    <button class="p-btn solo" id="btnRestart" title="Restart Race">RESTART</button>
+  </div>
+
+  <!-- CENTER: FIA 5-LIGHT START GANTRY & ALERTS -->
+  <div class="start-lights hidden" id="startLights">
+    <div class="lights-bar">
+      <span class="fia-light" id="fl0"></span>
+      <span class="fia-light" id="fl1"></span>
+      <span class="fia-light" id="fl2"></span>
+      <span class="fia-light" id="fl3"></span>
+      <span class="fia-light" id="fl4"></span>
+    </div>
+    <div class="lights-msg" id="lightsMsg">ENGINES READY</div>
+  </div>
+
+  <div class="race-banner hidden" id="raceBanner">SLIPSTREAM</div>
+
+  <!-- BOTTOM-LEFT: LIVE LUSAIL MINIMAP -->
+  <div class="hud-bl">
+    <canvas id="minimapCanvas" width="164" height="132"></canvas>
+    <div class="best-lap-badge"><span id="hudCircuit" style="color:inherit;margin-left:0;margin-right:8px;">LUSAIL</span>BEST <span id="hudBest">--:--.---</span></div>
+  </div>
+
+  <!-- BOTTOM-RIGHT: F1 SPEEDOMETER & DRS/ERS CLUSTER -->
+  <div class="hud-br">
+    <div class="rpm-leds" id="rpmLeds">
+      <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+    </div>
+    <div class="speed-cluster">
+      <div class="gear-box" id="hudGear">N</div>
+      <div class="speed-box">
+        <span class="speed-num" id="hudSpeed">0</span>
+        <span class="speed-unit">KM/H</span>
+      </div>
+    </div>
+    <div class="boost-row">
+      <span class="drs-badge" id="hudDrs">DRS / ERS</span>
+      <div class="ers-track"><div class="ers-fill" id="hudErsFill"></div></div>
+      <span class="ers-pct" id="hudErsPct">100%</span>
+    </div>
+    <div class="controls-hint">W/↑ GAS · S/↓ BRK · A/D STEER · SPACE BOOST · C CAM · T WEATHER · R RESET</div>
+  </div>
+
+  <!-- MOBILE TOUCH CONTROLS (shown on touch/narrow viewports) -->
+  <div class="touch-controls" id="touchControls">
+    <div class="touch-left">
+      <button class="t-pad" id="touchLeft">◄</button>
+      <button class="t-pad" id="touchRight">►</button>
+    </div>
+    <div class="touch-right">
+      <button class="t-pad drs" id="touchDrs">BOOST</button>
+      <button class="t-pad brk" id="touchBrake">BRK</button>
+      <button class="t-pad gas" id="touchGas">GAS</button>
+    </div>
+  </div>
+
+  <!-- START MENU OVERLAY -->
+  <div class="modal-backdrop" id="startModal">
+    <div class="modal-card">
+      <div class="brand-kicker" id="modalKicker">OPEN-SOURCE 3D WEBGL RACER · LUSAIL GP</div>
+      <h1 class="brand-title">APEX <span>F1</span></h1>
+      <p class="brand-sub">Real OpenF1 GPS circuits · 21 AI rivals · Day · Sunset · Night · Storm</p>
+
+      <div class="picker-label">SELECT CIRCUIT BIOME</div>
+      <div class="circuit-grid" id="circuitGrid">
+        <button class="circuit-opt active" data-circuit="lusail">
+          <strong>LUSAIL</strong>
+          <span>Qatar Desert</span>
+        </button>
+        <button class="circuit-opt" data-circuit="monaco">
+          <strong>MONACO</strong>
+          <span>Harbor &amp; Tunnel</span>
+        </button>
+        <button class="circuit-opt" data-circuit="monza">
+          <strong>MONZA</strong>
+          <span>Royal Forest</span>
+        </button>
+        <button class="circuit-opt" data-circuit="suzuka">
+          <strong>SUZUKA</strong>
+          <span>Figure-8 · Sakura</span>
+        </button>
+      </div>
+
+      <div class="picker-label">CHOOSE YOUR TEAM</div>
+      <div class="team-grid" id="teamGrid">
+        <button class="team-opt active" data-team="MCL" data-color="#F47600" data-name="McLaren">
+          <span class="t-swatch" style="background:#F47600"></span>
+          <strong>McLaren</strong>
+        </button>
+        <button class="team-opt" data-team="FER" data-color="#ED1131" data-name="Ferrari">
+          <span class="t-swatch" style="background:#ED1131"></span>
+          <strong>Ferrari</strong>
+        </button>
+        <button class="team-opt" data-team="RBR" data-color="#3671C6" data-name="Red Bull">
+          <span class="t-swatch" style="background:#3671C6"></span>
+          <strong>Red Bull</strong>
+        </button>
+        <button class="team-opt" data-team="MER" data-color="#00D2BE" data-name="Mercedes">
+          <span class="t-swatch" style="background:#00D2BE"></span>
+          <strong>Mercedes</strong>
+        </button>
+        <button class="team-opt" data-team="AMR" data-color="#229971" data-name="Aston Martin">
+          <span class="t-swatch" style="background:#229971"></span>
+          <strong>Aston</strong>
+        </button>
+      </div>
+
+      <div class="picker-label">WEATHER &amp; TIME OF DAY</div>
+      <div class="mode-row mode-row-4" id="modalThemeRow">
+        <button class="mode-opt active" data-theme="day">DAY</button>
+        <button class="mode-opt" data-theme="sunset">SUNSET</button>
+        <button class="mode-opt" data-theme="night">NIGHT</button>
+        <button class="mode-opt" data-theme="storm">STORM</button>
+      </div>
+
+      <button class="cta-race" id="btnStartRace">START 3-LAP GRAND PRIX</button>
+      <div class="modal-keys">WASD / Arrow Keys to drive · Space for DRS/ERS Boost · Touch ready</div>
+    </div>
+  </div>
+
+  <!-- CHECKERED FLAG FINISH OVERLAY -->
+  <div class="modal-backdrop hidden" id="finishModal">
+    <div class="modal-card finish-card">
+      <div class="brand-kicker" id="finishKicker">CHEQUERED FLAG · QATAR GRAND PRIX</div>
+      <h2 class="finish-pos" id="finPos">P1</h2>
+      <div class="finish-stats">
+        <div class="f-stat"><span>TOTAL TIME</span><strong id="finTotal">2:41.204</strong></div>
+        <div class="f-stat"><span>BEST LAP</span><strong id="finBest">0:51.882</strong></div>
+        <div class="f-stat"><span>TOP SPEED</span><strong id="finTop">334 KM/H</strong></div>
+      </div>
+      <button class="cta-race" id="btnPlayAgain">RACE AGAIN</button>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
