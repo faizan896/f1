@@ -1,5 +1,10 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/OrbitControls.js';
+import { EffectComposer } from 'three/addons/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/jsm/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/jsm/postprocessing/GTAOPass.js';
+import { UnrealBloomPass } from 'three/addons/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/jsm/postprocessing/OutputPass.js';
 
 /* ============================================================================
    APEX F1 // Milestone 1: Playable 3D Browser F1 Game on Lusail Circuit
@@ -634,6 +639,123 @@ function addOutlineShell(mesh, scale = 1.09) {
   mesh.add(shell);
   outlineMeshes.push(shell);
   return shell;
+}
+
+/* ===================== LOOK: "REAL LIGHT" (?look=real) ===================== */
+// Same clean shapes, physically based light: PBR materials, sky-lit environment, soft shadows,
+// ambient occlusion, aerial-perspective haze and bloom. No ink outlines, no stepped toon bands.
+const LOOK = (new URLSearchParams(location.search).get('look') || '') === 'real' ? 'real' : 'toon';
+const REAL = LOOK === 'real';
+let composer = null, gtaoPass = null, bloomPass = null, realEnvRT = null, pmremGen = null;
+const realMatCache = new WeakMap();
+const realMatPairs = [];
+let realTick = 0;
+const REAL_SKY = {};
+
+function realMat(m) {
+  if (!m || !m.isMeshToonMaterial) return m;
+  let r = realMatCache.get(m);
+  if (!r) {
+    r = new THREE.MeshStandardMaterial({
+      map: m.map, emissiveMap: m.emissiveMap, transparent: m.transparent, opacity: m.opacity,
+      side: m.side, vertexColors: m.vertexColors, alphaTest: m.alphaTest, depthWrite: m.depthWrite,
+      roughness: 0.86, metalness: 0, envMapIntensity: 0.85, polygonOffset: m.polygonOffset,
+      polygonOffsetFactor: m.polygonOffsetFactor, polygonOffsetUnits: m.polygonOffsetUnits
+    });
+    r.color = m.color;
+    r.emissive = m.emissive;
+    r.emissiveIntensity = m.emissiveIntensity;
+    realMatCache.set(m, r);
+    realMatPairs.push([m, r]);
+  }
+  return r;
+}
+
+function realConvert(root = scene) {
+  root.traverse((o) => {
+    if (!o.isMesh && !o.isInstancedMesh) return;
+    if (Array.isArray(o.material)) o.material = o.material.map(realMat);
+    else if (o.material && o.material.isMeshToonMaterial) {
+      o.material = realMat(o.material);
+      if (!o.material.transparent && o.geometry && o.geometry.type !== 'PlaneGeometry') o.castShadow = true;
+    }
+  });
+  for (const shell of outlineMeshes) shell.visible = false;
+  for (const e of carMeshes.values()) {
+    const paint = realMatCache.get(e.bodyMatToon);
+    if (paint) { paint.roughness = 0.32; paint.metalness = 0.15; paint.envMapIntensity = 1.2; }
+    const carbon = realMatCache.get(e.carbonMatToon);
+    if (carbon) { carbon.roughness = 0.45; carbon.metalness = 0.2; }
+    for (const bp of e.bodyParts) bp.material = paint || bp.material;
+    for (const cp of e.carbonParts) cp.material = carbon || cp.material;
+  }
+  for (const [m, r] of realMatPairs) {
+    r.emissiveIntensity = m.emissiveIntensity;
+    r.opacity = m.opacity;
+    r.visible = m.visible;
+    if (r.map !== m.map) { r.map = m.map; r.needsUpdate = true; }
+  }
+}
+
+function initRealLook() {
+  if (!REAL) return;
+  REAL_SKY.day = makeSkyGradientTex([[0, '#3d6fb6'], [0.3, '#7ea7d8'], [0.47, '#c9dbec'], [0.52, '#e3ebf2'], [1, '#9aa7b3']]);
+  REAL_SKY.sunset = makeSkyGradientTex([[0, '#26315c'], [0.28, '#6d6a92'], [0.42, '#d39a86'], [0.5, '#ffc98f'], [0.54, '#ffd9a8'], [1, '#5a463c']]);
+  REAL_SKY.night = makeSkyGradientTex([[0, '#03050c'], [0.4, '#0a1022'], [0.5, '#1a2236'], [1, '#05070d']]);
+  REAL_SKY.storm = makeSkyGradientTex([[0, '#3b4451'], [0.45, '#6c7683'], [0.52, '#8b949e'], [1, '#3a4048']]);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  sunLight.shadow.mapSize.set(4096, 4096);
+  sunLight.shadow.normalBias = 0.04;
+  sunLight.shadow.radius = 3;
+  pmremGen = new THREE.PMREMGenerator(renderer);
+  composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  gtaoPass = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
+  gtaoPass.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.4, thickness: 1.5, scale: 1.1, samples: 12 });
+  gtaoPass.blendIntensity = 0.85;
+  composer.addPass(gtaoPass);
+  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.32, 0.55, 0.88);
+  composer.addPass(bloomPass);
+  composer.addPass(new OutputPass());
+}
+
+// Per-theme light rig for the real look (called at the end of applyTheme)
+function applyRealTheme(theme) {
+  if (!REAL) return;
+  const rig = {
+    day: { sun: 0xfff1dc, si: 3.0, sky: 0xbcd3ee, gnd: 0x7d7262, hi: 0.75, fog: 0xc6d7e8, fd: 0.00062, exp: 1.0, bloom: 0.25 },
+    sunset: { sun: 0xffb070, si: 3.4, sky: 0xe7b49a, gnd: 0x4a3328, hi: 0.6, fog: 0xe8b48c, fd: 0.00085, exp: 1.06, bloom: 0.42 },
+    night: { sun: 0xcad8ff, si: 1.5, sky: 0x2a3550, gnd: 0x07090f, hi: 0.35, fog: 0x0b1020, fd: 0.0011, exp: 1.12, bloom: 0.75 },
+    storm: { sun: 0xd5dde6, si: 1.1, sky: 0x8a96a4, gnd: 0x3a3f46, hi: 0.95, fog: 0x7f8a96, fd: 0.0032, exp: 1.0, bloom: 0.15 }
+  }[theme];
+  sunLight.color.setHex(rig.sun);
+  sunLight.intensity = rig.si;
+  hemiLight.color.setHex(rig.sky);
+  hemiLight.groundColor.setHex(rig.gnd);
+  hemiLight.intensity = rig.hi;
+  rimLight.intensity = 0;
+  scene.fog = new THREE.FogExp2(rig.fog, rig.fd);
+  scene.background = new THREE.Color(rig.fog);
+  renderer.toneMappingExposure = rig.exp;
+  if (bloomPass) bloomPass.strength = rig.bloom;
+  skyDomeMesh.material.map = REAL_SKY[theme];
+  skyDomeMesh.material.needsUpdate = true;
+  if (cloudGroup) cloudGroup.visible = false;
+  // Image-based light from the sky itself, so shade colours match the sky
+  if (pmremGen) {
+    const envScene = new THREE.Scene();
+    envScene.add(new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), new THREE.MeshBasicMaterial({ map: REAL_SKY[theme], side: THREE.BackSide })));
+    if (realEnvRT) realEnvRT.dispose();
+    realEnvRT = pmremGen.fromScene(envScene, 0.04);
+    scene.environment = realEnvRT.texture;
+    scene.environmentIntensity = theme === 'night' ? 0.25 : 0.8;
+  }
+  realConvert();
+}
+
+function renderReal() {
+  if (++realTick % 20 === 0) realConvert();
+  composer.render();
 }
 
 function initThreeScene() {
@@ -3901,6 +4023,7 @@ function applyTheme(theme) {
 
   $('themeGroup').querySelectorAll('.p-btn').forEach((b) => b.classList.toggle('active', b.dataset.theme === theme));
   $('modalThemeRow').querySelectorAll('.mode-opt').forEach((b) => b.classList.toggle('active', b.dataset.theme === theme));
+  applyRealTheme(theme);
 }
 
 /* ===================== 6. SETUP GRID & START 5-LIGHT SEQUENCE ===================== */
@@ -6174,6 +6297,7 @@ function resizeAll() {
   const h = window.innerHeight;
   renderer.setSize(w, h, false);
   resizeHaze();
+  if (composer) { composer.setSize(w, h); }
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
 
@@ -6241,6 +6365,7 @@ function resizeHaze() {
 
 const _hazeV = new THREE.Vector3();
 function renderWithHaze(tSec) {
+  if (REAL && composer) { renderReal(); return; }
   if (!hazeRT) { renderer.render(scene, camera); return; }
   const spots = hazeMat.uniforms.uSpots.value;
   spots.forEach((v) => v.set(0, 0, 0, 0));
@@ -6457,6 +6582,7 @@ function cineFrame() {
 async function boot() {
   const params = new URLSearchParams(window.location.search);
   initThreeScene();
+  initRealLook();
   bindEvents();
   await loadCircuit(params.get('circuit') || 'lusail');
   resizeAll();
@@ -6484,7 +6610,7 @@ async function boot() {
   }
   if (params.get('debug') === '1') window.__dbg = { scene, state, camera, THREE, input, step: stepGame, profileSpeed, sampleTrack, assists, career, ghost, PITL: () => PITL, pitWorld, setCamMode, carMeshes, startSeasonRound, buyUpgrade, renderMenuCareer };
 
-  if (params.get('cine') === '1') window.__cine = { setup: cineSetup, frame: cineFrame, shots: CINE_SHOTS.length };
+  if (params.get('cine') === '1') window.__cine = { setup: cineSetup, frame: cineFrame, shots: CINE_SHOTS.length, stop: () => { CINE.on = false; document.body.classList.remove('cine'); } };
   renderMenuCareer();
   requestAnimationFrame(loop);
 }
