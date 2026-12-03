@@ -63,7 +63,7 @@ The Minecraft video you sent is the model to learn from. Its shapes are simple b
 1. **Light and atmosphere.** This makes the biggest difference and is the main lesson from your video. *(Done: real light is the default.)*
 2. **Clean broadcast UI.** Remove every overlap. *(Done: nothing is drawn over the road; controls live behind MENU.)*
 3. **2026 car model and liveries.** *(Done: smooth lofted body, airfoil wings, rounded tyres, 11 team liveries.)*
-4. **Track surface and trackside** for each circuit.
+4. **Track surface and trackside** for each circuit. *(Done: kerbs only at corners, thin white track-limit lines, TecPro at corners and concrete walls with hoardings elsewhere, fine catch fences, dark marshal panels, grass ground at Monza and Suzuka.)*
 5. **Cities and landmarks.**
 6. **Pit lane, garages and a realistic human pit crew.**
 7. **Life:** crowds, marshals, flags and moving cameras.
