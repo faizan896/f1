@@ -741,11 +741,12 @@ function realMat(m) {
   let r = realMatCache.get(m);
   if (!r) {
     r = new THREE.MeshStandardMaterial({
-      map: m.map, emissiveMap: m.emissiveMap, transparent: m.transparent, opacity: m.opacity,
+      map: m.map, alphaMap: m.alphaMap, emissiveMap: m.emissiveMap, transparent: m.transparent, opacity: m.opacity,
       side: m.side, vertexColors: m.vertexColors, alphaTest: m.alphaTest, depthWrite: m.depthWrite,
       roughness: 0.86, metalness: 0, envMapIntensity: 0.85, polygonOffset: m.polygonOffset,
       polygonOffsetFactor: m.polygonOffsetFactor, polygonOffsetUnits: m.polygonOffsetUnits
     });
+    if (m.userData.pbr) Object.assign(r, m.userData.pbr, { roughness: 1, metalness: 1, envMapIntensity: 1 });
     r.color = m.color;
     r.emissive = m.emissive;
     r.emissiveIntensity = m.emissiveIntensity;
@@ -949,7 +950,8 @@ function disposeObject(root) {
     if (o.material) {
       const mats = Array.isArray(o.material) ? o.material : [o.material];
       for (const m of mats) {
-        if (m.map) m.map.dispose();
+        for (const k of ['map', 'emissiveMap', 'roughnessMap', 'alphaMap']) if (m[k]) m[k].dispose();
+        if (m.userData.pbr) m.userData.pbr.roughnessMap.dispose();
         m.dispose();
       }
     }
@@ -962,6 +964,8 @@ function buildWorldForCircuit() {
     disposeObject(worldGroup);
   }
   kerbMeshes = [];
+  terrainVtxCache = new Map();
+  state.landMask = null;
   gantryLights = [];
   marshalLedMats = [];
   nightEmissiveMats = [];
@@ -2023,14 +2027,37 @@ function terrainHeight(x, z, biome, d = trackDistance(x, z)) {
   return rampK * st.amp * (0.35 + n) * sector * (1 + far * 0.6) - 0.6;
 }
 
+function terrainGridSpec() {
+  const b = state.minimapBounds;
+  const radius = Math.max(b.bx1 - b.bx0, b.bz1 - b.bz0) / 2;
+  return { cx: (b.bx0 + b.bx1) / 2, cz: (b.bz0 + b.bz1) / 2, size: (radius + 820) * 2, seg: 150 };
+}
+
+// Height of the triangulated terrain mesh itself (not the smooth noise function), so objects
+// placed on the hills sit exactly on the faces that are drawn
+let terrainVtxCache = new Map();
+function terrainMeshHeight(x, z, biome) {
+  const { cx, cz, size, seg } = terrainGridSpec();
+  const cell = size / seg;
+  const gx = (x - cx + size / 2) / cell, gz = (z - cz + size / 2) / cell;
+  const ix = Math.max(0, Math.min(seg - 1, Math.floor(gx))), iz = Math.max(0, Math.min(seg - 1, Math.floor(gz)));
+  const fx = gx - ix, fz = gz - iz;
+  const hv = (i, k) => {
+    const key = biome + (i * 1000 + k);
+    let v = terrainVtxCache.get(key);
+    if (v === undefined) { v = terrainHeight(cx - size / 2 + i * cell, cz - size / 2 + k * cell, biome); terrainVtxCache.set(key, v); }
+    return v;
+  };
+  const ha = hv(ix, iz), hb = hv(ix, iz + 1), hc = hv(ix + 1, iz + 1), hd = hv(ix + 1, iz);
+  // PlaneGeometry splits each cell along the b-d diagonal: faces (a,b,d) and (b,c,d)
+  if (fx + fz <= 1) return ha + (hd - ha) * fx + (hb - ha) * fz;
+  return hc + (hb - hc) * (1 - fx) + (hd - hc) * (1 - fz);
+}
+
 function buildTerrain(biome) {
   const st = TERRAIN_STYLE[biome];
   if (!st) return;
-  const b = state.minimapBounds;
-  const cx = (b.bx0 + b.bx1) / 2, cz = (b.bz0 + b.bz1) / 2;
-  const radius = Math.max(b.bx1 - b.bx0, b.bz1 - b.bz0) / 2;
-  const size = (radius + 820) * 2;
-  const seg = 150;
+  const { cx, cz, size, seg } = terrainGridSpec();
   const geo = new THREE.PlaneGeometry(size, size, seg, seg);
   geo.rotateX(-Math.PI / 2);
   const pos = geo.attributes.position;
@@ -2046,11 +2073,28 @@ function buildTerrain(biome) {
     const jitter = 0.94 + hash2(x * 0.07, z * 0.07) * 0.12;
     cols[i * 3] = tmp.r * jitter; cols[i * 3 + 1] = tmp.g * jitter; cols[i * 3 + 2] = tmp.b * jitter;
   }
+  // Where the real city climbs the hills (Monaco), drape its streets and plazas over the slope
+  const LM = state.landMask;
+  let cityMap = null;
+  if (LM) {
+    const alpha = LM.alphaC.getContext('2d').getImageData(0, 0, LM.S, LM.S).data;
+    cityMap = LM.map;
+    const uv = new Float32Array(pos.count * 2);
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i) + cx, z = pos.getZ(i) + cz;
+      const u = (x - LM.x0) / LM.size, v = (z - LM.z0) / LM.size;
+      uv[i * 2] = u; uv[i * 2 + 1] = 1 - v;
+      const px = Math.floor(u * LM.S), py = Math.floor(v * LM.S);
+      const hV = pos.getY(i);
+      if (hV < 3.5 && px >= 0 && py >= 0 && px < LM.S && py < LM.S && alpha[(py * LM.S + px) * 4] > 127) cols[i * 3] = cols[i * 3 + 1] = cols[i * 3 + 2] = 1;
+    }
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  }
   geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
   const flatGeo = geo.toNonIndexed();
   flatGeo.computeVertexNormals();
   geo.dispose();
-  const mat = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: toonGradientMap });
+  const mat = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: toonGradientMap, map: cityMap });
   nightDimMats.push(mat);
   const terrain = new THREE.Mesh(flatGeo, mat);
   terrain.position.set(cx, 0, cz);
@@ -2064,8 +2108,8 @@ function buildTerrain(biome) {
     const x = cx + (rnd() - 0.5) * size * 0.92, z = cz + (rnd() - 0.5) * size * 0.92;
     const d = trackDistance(x, z);
     if (d < TRACK_HALF_W + st.flat + 30) continue;
-    const h = terrainHeight(x, z, biome, d);
-    if (h < st.amp * 0.12) continue;
+    if (terrainHeight(x, z, biome, d) < st.amp * 0.12) continue;
+    const h = terrainMeshHeight(x, z, biome);
     if (isInsideBuilding(x, z, 6)) continue;
     items.push({ x, z, h, r: rnd(), k: Math.min(1, h / st.amp) });
   }
@@ -2294,8 +2338,10 @@ function buildTrackSurfaceDetail(cfg) {
 }
 
 /* ===================== 4D. DETAILED SCENERY KIT (facades, layered trees, crowds, life) ===================== */
-const FACADE_TILE_W = 16;   // world units covered by one facade texture tile (4 window bays)
-const FACADE_TILE_H = 12.8; // 4 floors of 3.2 units
+const FACADE_TILE_W = 28;   // world units covered by one facade texture tile (8 window bays of 3.5 m)
+const FACADE_TILE_H = 25.6; // 8 floors of 3.2 m
+const FACADE_GF = 4.2;      // shop / lobby ground floor
+const FACADE_PARAPET = 0.7;
 
 // ---------- Real buildings from OpenStreetMap (tools/osm_buildings.py), drawn in the toon style ----------
 const OSM_LOW = new Set(['garage', 'garages', 'shed', 'carport', 'roof', 'hut', 'kiosk', 'toilets', 'service', 'transformer_tower', 'container', 'cabin']);
@@ -2404,44 +2450,70 @@ function buildOsmCity(biome) {
   const o = state.osm;
   if (!o || !o.buildings.length) return;
   const style = biome === 'harbor' || biome === 'forest' ? 'riviera' : 'modern';
-  const { map, emissiveMap } = makeFacadeTextures(style);
-  const wallMat = new THREE.MeshToonMaterial({
-    map, emissiveMap, emissive: 0xffffff, emissiveIntensity: 0, gradientMap: toonGradientMap, vertexColors: true, side: THREE.DoubleSide
-  });
-  nightEmissiveMats.push(wallMat);
+  const set = makeFacadeSet(style);
+  const wallMats = set.variants.map((t) => facadeMat(t, true));
+  const shopMat = facadeMat(set.shop, true);
+  const plainMat = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: toonGradientMap, side: THREE.DoubleSide });
+  nightDimMats.push(plainMat);
   const roofMat = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: toonGradientMap, side: THREE.DoubleSide });
   nightDimMats.push(roofMat);
   const palettes = {
-    harbor: [0xfde2c8, 0xfcd5ce, 0xf6e7b4, 0xe8d5c4, 0xfff1e6, 0xf2c6a0, 0xd9e7f5, 0xfecaca, 0xf5f5f4],
-    forest: [0xf4e1c1, 0xe9c79b, 0xf8efe0, 0xe7b98a, 0xd6c3a5, 0xfde68a],
-    desert: [0xf5f0e6, 0xe7dcc8, 0xd6c7a8, 0xffffff, 0xcbd5e1],
-    park: [0xf8fafc, 0xe2e8f0, 0xe7e5e4, 0xdbeafe, 0xfef3c7]
+    harbor: [0xf3dcc2, 0xf0d2c6, 0xefe3b8, 0xe4d4c4, 0xf7efe4, 0xe9c5a3, 0xdde4ea, 0xf1cfc4, 0xeeeae4, 0xe8d9b0],
+    forest: [0xefdcc0, 0xe4c39c, 0xf3ebde, 0xdfb68e, 0xd3c3a8, 0xf0dca0, 0xe9d6c8],
+    desert: [0xf1ece2, 0xe4d9c6, 0xd5c7aa, 0xf6f4ef, 0xd3d9df, 0xc9ccd0],
+    park: [0xf2f3f4, 0xe1e5ea, 0xe5e2de, 0xdce4ee, 0xf1ead6, 0xd4d4d0]
   };
   const pal = palettes[biome] || palettes.park;
-  const roofPal = biome === 'harbor' ? [0xc2410c, 0x9a3412, 0xa8a29e, 0x78716c] : [0x78716c, 0x57534e, 0xa8a29e, 0x64748b];
-  const W = { pos: [], nor: [], uv: [], col: [] };
-  const R = { pos: [], nor: [], col: [] };
-  const col = new THREE.Color(), rc = new THREE.Color();
+  const roofPal = biome === 'harbor' || biome === 'forest'
+    ? [0xb4532a, 0x9c4a2a, 0xa8a29e, 0x8b8680, 0xc0b9ae, 0x6b6560]
+    : [0x8b8680, 0x6b6763, 0xa8a29e, 0x737b86, 0xb9b6b0];
+  const mkBuf = () => ({ pos: [], nor: [], uv: [], col: [] });
+  const W = wallMats.map(mkBuf), SH = mkBuf(), P = mkBuf(), R = mkBuf();
+  const col = new THREE.Color(), rc = new THREE.Color(), pc = new THREE.Color();
   const hasTerrain = !!TERRAIN_STYLE[biome];
+  const HOUSES = new Set(['house', 'detached', 'semidetached_house', 'villa', 'bungalow', 'terrace', 'farm']);
+  const quad = (D, a, c, ya, yb, nx, nz, uvs, cc) => {
+    const pts = [[a, ya, 0], [c, ya, 1], [c, yb, 2], [a, ya, 0], [c, yb, 2], [a, yb, 3]];
+    for (const [p, y, k] of pts) {
+      D.pos.push(p.x, y, p.z);
+      D.nor.push(nx, 0, nz);
+      if (uvs) D.uv.push(uvs[k][0], uvs[k][1]);
+      D.col.push(cc.r, cc.g, cc.b);
+    }
+  };
   o.buildings.forEach((b, bi) => {
     if (PITL.ok && (inPitZone(b.c[0], b.c[1]) || b.poly.some((q) => inPitZone(q.x, q.z)))) return;
     const rnd = hash2(b.c[0] * 0.37 + bi, b.c[1] * 0.29);
+    const rnd2 = hash2(b.c[1] * 0.53 - bi, b.c[0] * 0.17);
     const h = osmHeight(b, biome, rnd);
     let ground = 0;
     if (hasTerrain) {
       ground = Infinity;
-      for (const p of b.poly) ground = Math.min(ground, terrainHeight(p.x, p.z, biome));
+      const n = b.poly.length;
+      for (let i = 0; i < n; i++) {
+        const p = b.poly[i], q = b.poly[(i + 1) % n];
+        ground = Math.min(ground, terrainMeshHeight(p.x, p.z, biome), terrainMeshHeight((p.x + q.x) / 2, (p.z + q.z) / 2, biome));
+      }
       ground = Math.max(-0.3, ground);
     }
-    const y0 = ground - 1 + (b.m || (b.t === 'roof' ? Math.max(0, h - 0.6) : 0)) + (b.m || b.t === 'roof' ? 1 : 0);
-    const y1 = ground + h;
+    const raised = b.m || b.t === 'roof';
+    const y0 = ground - 1 + (b.m || (b.t === 'roof' ? Math.max(0, h - 0.6) : 0)) + (raised ? 1 : 0);
     col.setHex(pal[Math.floor(rnd * 977) % pal.length]);
     if (b.col) { try { col.setStyle(b.col); col.lerp(new THREE.Color(0xffffff), 0.35); } catch (e) { /* keep palette */ } }
-    if (b.n && /casino/i.test(b.n)) col.setHex(0xfde68a);
-    rc.setHex(b.rc ? 0x9a3412 : roofPal[Math.floor(rnd * 613) % roofPal.length]);
+    if (b.n && /casino/i.test(b.n)) col.setHex(0xf1e2b8);
+    rc.setHex(roofPal[Math.floor(rnd * 613) % roofPal.length]);
     if (b.rc) { try { rc.setStyle(b.rc); } catch (e) { /* keep palette */ } }
-    if (b.t === 'grandstand') { col.setHex(0xb4b9bf); rc.setHex(0x1d4ed8); }
-    const plain = OSM_PLAIN.has(b.t) || h < 4.5;
+    if (b.t === 'grandstand') { col.setHex(0xb4b9bf); rc.setHex(0x9aa3ad); }
+    rc.offsetHSL(0, 0, (rnd2 - 0.5) * 0.06);
+    const plain = OSM_PLAIN.has(b.t) || h < 4.5 || raised;
+    const shop = !plain && !HOUSES.has(b.t) && h >= 9;
+    // Ground floor, whole storeys of facade, then a parapet, so no window is ever cut in half
+    const gTop = shop ? ground + FACADE_GF : ground + 0.3;
+    const pTop = plain ? ground + h : gTop + Math.max(1, Math.round((ground + h - FACADE_PARAPET - gTop) / 3.2)) * 3.2;
+    const y1 = plain ? ground + h : pTop + FACADE_PARAPET;
+    const vi = facadeVariant(style, y1 - ground, rnd2);
+    const vOff = Math.floor(rnd * 8) / 8, uOff = Math.floor(rnd2 * 8) / 8;
+    pc.copy(col).multiplyScalar(0.86);
     const sgn = b.A >= 0 ? 1 : -1;
     const poly = b.poly;
     let u = 0;
@@ -2450,16 +2522,18 @@ function buildOsmCity(biome) {
       const L = Math.hypot(c.x - a.x, c.z - a.z);
       if (L < 0.05) continue;
       const nx = ((c.z - a.z) / L) * sgn, nz = (-(c.x - a.x) / L) * sgn;
-      const u0 = u / FACADE_TILE_W, u1 = (u + L) / FACADE_TILE_W;
-      const v0 = 0, v1 = (y1 - y0) / FACADE_TILE_H;
-      const quad = [[a, y0, u0, v0], [c, y0, u1, v0], [c, y1, u1, v1], [a, y0, u0, v0], [c, y1, u1, v1], [a, y1, u0, v1]];
-      for (const [p, y, uu, vv] of quad) {
-        W.pos.push(p.x, y, p.z);
-        W.nor.push(nx, 0, nz);
-        if (plain) W.uv.push(0.01, 0.02); else W.uv.push(uu, vv);
-        W.col.push(col.r, col.g, col.b);
-      }
-      u += L;
+      // start each wall on a whole bay so windows sit evenly between the corners
+      const bays = Math.max(1, Math.round(L / 3.5));
+      const u0 = uOff + u / 8, u1 = uOff + (u + bays) / 8;
+      u += bays;
+      if (plain) { quad(P, a, c, y0, y1, nx, nz, null, col); continue; }
+      if (shop) {
+        const s0 = (y0 - ground) / FACADE_GF;
+        quad(SH, a, c, y0, gTop, nx, nz, [[u0, s0], [u1, s0], [u1, 1], [u0, 1]], col);
+      } else if (y0 < gTop) quad(P, a, c, y0, gTop, nx, nz, null, pc);
+      const v1 = vOff + (pTop - gTop) / FACADE_TILE_H;
+      quad(W[vi], a, c, gTop, pTop, nx, nz, [[u0, vOff], [u1, vOff], [u1, v1], [u0, v1]], col);
+      quad(P, a, c, pTop, y1, nx, nz, null, pc);
     }
     const contour = poly.map((p) => new THREE.Vector2(p.x, p.z));
     let tris;
@@ -2475,6 +2549,7 @@ function buildOsmCity(biome) {
     }
   });
   const mk = (D, mat, withUv) => {
+    if (!D.pos.length) return null;
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(D.pos, 3));
     g.setAttribute('normal', new THREE.Float32BufferAttribute(D.nor, 3));
@@ -2486,7 +2561,9 @@ function buildOsmCity(biome) {
     worldGroup.add(m);
     return m;
   };
-  mk(W, wallMat, true);
+  W.forEach((D, i) => mk(D, wallMats[i], true));
+  mk(SH, shopMat, true);
+  mk(P, plainMat, false);
   mk(R, roofMat, false);
 }
 
@@ -2499,38 +2576,51 @@ function paintOsmLand(colCtx, alphaCtx, k, x0, z0, landCol) {
     pts.forEach((p, i) => { const px = (p.x - x0) * k, py = (p.z - z0) * k; if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py); });
     if (close) ctx.closePath();
   };
-  for (const ctx of [colCtx, alphaCtx]) {
+  // Alpha: the land is solid wherever the city is, so the sea never shows through between blocks
+  // (real harbour / marina water is cut back out afterwards, then quays and piers are restored)
+  const cover = (ctx, col) => {
     ctx.lineJoin = ctx.lineCap = 'round';
-    const isA = ctx === alphaCtx;
-    for (const b of o.buildings) {
-      path(ctx, b.poly, true);
-      ctx.fillStyle = isA ? '#fff' : landCol;
-      ctx.strokeStyle = ctx.fillStyle;
-      ctx.lineWidth = 22 * k;
-      ctx.fill(); ctx.stroke();
-    }
-    for (const a of o.areas) {
-      if (a.k === 'water') continue;
-      path(ctx, a.pts, true);
-      ctx.fillStyle = isA ? '#fff' : a.k === 'park' ? '#8fae5a' : '#cbc3b5';
-      ctx.fill();
-    }
-    for (const r of o.roads) {
-      path(ctx, r.pts, false);
-      ctx.strokeStyle = isA ? '#fff' : '#e7e5e4';
-      ctx.lineWidth = (r.w + (isA ? 8 : 3)) * k;
-      ctx.stroke();
-    }
-    if (!isA) {
-      for (const r of o.roads) {
-        if (r.w < 5) continue;
-        path(ctx, r.pts, false);
-        ctx.strokeStyle = '#6b7280';
-        ctx.lineWidth = r.w * k;
-        ctx.stroke();
-      }
-    }
+    ctx.fillStyle = ctx.strokeStyle = col;
+    for (const b of o.buildings) { path(ctx, b.poly, true); ctx.lineWidth = 18 * k; ctx.fill(); ctx.stroke(); }
+    for (const a of o.areas) { if (a.k === 'water') continue; path(ctx, a.pts, true); ctx.fill(); }
+    for (const r of o.roads) { path(ctx, r.pts, false); ctx.lineWidth = (r.w + 8) * k; ctx.stroke(); }
+  };
+  const ac = alphaCtx;
+  cover(ac, '#fff');
+  ac.fillStyle = '#000';
+  for (const a of o.areas) { if (a.k === 'water') { path(ac, a.pts, true); ac.fill(); } }
+  ac.fillStyle = ac.strokeStyle = '#fff';
+  for (const b of o.buildings) { path(ac, b.poly, true); ac.lineWidth = 4 * k; ac.fill(); ac.stroke(); }
+  for (const r of o.roads) { path(ac, r.pts, false); ac.lineWidth = (r.w + 4) * k; ac.stroke(); }
+
+  // Colour: plazas and pavements, parks, then asphalt streets with kerb stones and centre lines
+  const cc = colCtx;
+  cover(cc, landCol);
+  for (const b of o.buildings) {
+    path(cc, b.poly, true);
+    cc.fillStyle = cc.strokeStyle = '#cfc7b8';
+    cc.lineWidth = 7 * k;
+    cc.fill(); cc.stroke();
   }
+  for (const a of o.areas) {
+    if (a.k === 'water') continue;
+    path(cc, a.pts, true);
+    cc.fillStyle = a.k === 'park' ? '#7f9a4e' : '#c9c1b2';
+    cc.fill();
+  }
+  const roads = o.roads.filter((r) => r.w >= 3);
+  for (const r of roads) { path(cc, r.pts, false); cc.strokeStyle = '#d9d3c8'; cc.lineWidth = (r.w + 4) * k; cc.stroke(); }
+  for (const r of roads) { path(cc, r.pts, false); cc.strokeStyle = '#8f8a82'; cc.lineWidth = (r.w + 0.8) * k; cc.stroke(); }
+  for (const r of roads) { path(cc, r.pts, false); cc.strokeStyle = '#55585e'; cc.lineWidth = r.w * k; cc.stroke(); }
+  cc.setLineDash([3 * k, 4 * k]);
+  for (const r of roads) {
+    if (r.w < 6) continue;
+    path(cc, r.pts, false);
+    cc.strokeStyle = 'rgba(236,236,232,0.7)';
+    cc.lineWidth = Math.max(1, 0.25 * k);
+    cc.stroke();
+  }
+  cc.setLineDash([]);
 }
 
 function seededRand(seed) {
@@ -2541,81 +2631,199 @@ function seededRand(seed) {
   };
 }
 
-function makeFacadeTextures(style) {
-  const S = 512;
-  const bay = S / 4;
-  const floor = S / 4;
-  const wall = document.createElement('canvas');
-  const lit = document.createElement('canvas');
-  wall.width = wall.height = lit.width = lit.height = S;
-  const w = wall.getContext('2d');
-  const l = lit.getContext('2d');
-  const rand = seededRand(style === 'riviera' ? 0.31 : 0.77);
-  w.fillStyle = '#ffffff';
-  w.fillRect(0, 0, S, S);
-  l.fillStyle = '#000000';
-  l.fillRect(0, 0, S, S);
-  // subtle plaster noise
-  for (let i = 0; i < 900; i++) {
-    w.fillStyle = `rgba(0,0,0,${(rand() * 0.05).toFixed(3)})`;
-    w.fillRect(rand() * S, rand() * S, 3, 3);
-  }
-  for (let fy = 0; fy < 4; fy++) {
-    const y0 = fy * floor;
-    // floor slab / cornice line
-    w.fillStyle = 'rgba(0,0,0,0.16)';
-    w.fillRect(0, y0 + floor - 6, S, 6);
-    for (let bx = 0; bx < 4; bx++) {
-      const x0 = bx * bay;
-      const on = rand() < (style === 'modern' ? 0.3 : 0.42);
-      const warm = rand() < 0.75;
-      if (style === 'riviera') {
-        // tall window with green shutters and a wrought-iron balcony
-        const wx = x0 + bay * 0.34, ww = bay * 0.32, wy = y0 + floor * 0.18, wh = floor * 0.58;
-        w.fillStyle = '#1f2937';
-        w.fillRect(wx, wy, ww, wh);
-        w.fillStyle = 'rgba(148, 163, 184, 0.55)';
-        w.fillRect(wx + 3, wy + 3, ww - 6, wh * 0.4);
-        w.fillStyle = '#15803d';
-        w.fillRect(wx - ww * 0.42, wy, ww * 0.38, wh);
-        w.fillRect(wx + ww * 1.04, wy, ww * 0.38, wh);
-        w.fillStyle = 'rgba(0,0,0,0.25)';
-        for (let k = 0; k < 6; k++) {
-          w.fillRect(wx - ww * 0.42, wy + k * wh / 6, ww * 0.38, 2);
-          w.fillRect(wx + ww * 1.04, wy + k * wh / 6, ww * 0.38, 2);
-        }
-        if (fy % 2 === 0) {
-          w.fillStyle = '#111827';
-          w.fillRect(wx - ww * 0.5, wy + wh - 2, ww * 2, 4);
-          for (let k = 0; k <= 8; k++) w.fillRect(wx - ww * 0.5 + k * (ww * 2) / 8, wy + wh * 0.78, 2, wh * 0.22);
-        }
-        if (on) {
-          l.fillStyle = warm ? '#fbbf24' : '#e0f2fe';
-          l.fillRect(wx, wy, ww, wh);
-        }
-      } else {
-        // modern curtain wall: wide glass band with mullions
-        const wx = x0 + 6, ww = bay - 12, wy = y0 + 10, wh = floor - 22;
-        w.fillStyle = '#334155';
-        w.fillRect(wx, wy, ww, wh);
-        w.fillStyle = 'rgba(186, 230, 253, 0.45)';
-        w.fillRect(wx + 4, wy + 4, ww * 0.5, wh * 0.35);
-        w.fillStyle = '#0f172a';
-        w.fillRect(wx + ww / 2 - 1, wy, 3, wh);
-        if (on) {
-          l.fillStyle = warm ? '#fcd34d' : '#bae6fd';
-          l.fillRect(wx, wy, ww, wh);
+// Facade texture sets. Each texture covers 8 bays x 8 floors (FACADE_TILE_W x FACADE_TILE_H).
+// Three canvases per variant: albedo, night-window emissive, and a roughness(G)/metalness(B) map
+// so glass reflects the sky in the real-light look.
+function makeFacadeSet(style) {
+  const S = 1024, B = S / 8;
+  const mk = (seed, paint, w = S, h = S) => {
+    const cs = [0, 1, 2].map(() => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; });
+    const [a, e, r] = cs.map((c) => c.getContext('2d'));
+    a.fillStyle = '#ffffff'; a.fillRect(0, 0, w, h);
+    e.fillStyle = '#000000'; e.fillRect(0, 0, w, h);
+    r.fillStyle = 'rgb(0,232,0)'; r.fillRect(0, 0, w, h);
+    const rand = seededRand(seed);
+    // plaster / concrete grain
+    for (let i = 0; i < (w * h) / 900; i++) {
+      a.fillStyle = `rgba(${rand() < 0.5 ? '0,0,0' : '255,255,255'},${(rand() * 0.05).toFixed(3)})`;
+      a.fillRect(rand() * w, rand() * h, 2 + rand() * 4, 2 + rand() * 4);
+    }
+    // glass: albedo + mirror-ish roughness/metalness, optional warm/cool night light
+    const glass = (x, y, gw, gh, lit, tone = '#6f8299') => {
+      const g = a.createLinearGradient(0, y, 0, y + gh);
+      g.addColorStop(0, tone); g.addColorStop(1, '#3d4a5a');
+      a.fillStyle = g; a.fillRect(x, y, gw, gh);
+      r.fillStyle = 'rgb(0,40,90)'; r.fillRect(x, y, gw, gh);
+      if (lit > 0) {
+        const warm = rand() < 0.7;
+        const k = (0.35 + rand() * 0.65) * lit;
+        e.fillStyle = warm ? `rgba(255,196,110,${k})` : `rgba(214,232,255,${k})`;
+        e.fillRect(x, y, gw, gh);
+        // curtains / blinds break up the lit pane
+        if (rand() < 0.5) { e.fillStyle = 'rgba(0,0,0,0.55)'; e.fillRect(x, y, gw, gh * (0.2 + rand() * 0.5)); }
+      }
+    };
+    const rect = (x, y, rw, rh, col, ctx = a) => { ctx.fillStyle = col; ctx.fillRect(x, y, rw, rh); };
+    paint({ a, e, r, rand, glass, rect, B, S, w, h });
+    const tex = cs.map((c, i) => {
+      const t = new THREE.CanvasTexture(c);
+      t.wrapS = t.wrapT = THREE.RepeatWrapping;
+      if (i < 2) t.colorSpace = THREE.SRGBColorSpace;
+      t.anisotropy = 4;
+      return t;
+    });
+    return { map: tex[0], emissiveMap: tex[1], rmMap: tex[2] };
+  };
+  const litP = (rand, p) => (rand() < p ? 1 : 0);
+
+  // Belle-epoque Riviera block: tall windows, louvred shutters (some closed), iron balconies, cornices
+  const belle = (seed, shutter, stone) => mk(seed, ({ a, rand, glass, rect, B, S }) => {
+    for (let fy = 0; fy < 8; fy++) {
+      const y0 = fy * B;
+      rect(0, y0 + B - 7, S, 7, 'rgba(0,0,0,0.13)');
+      rect(0, y0 + B - 9, S, 2, 'rgba(255,255,255,0.35)');
+      if (stone && fy % 4 === 3) for (let k = 0; k < S; k += 32) rect(k, y0 + 4, 30, 1, 'rgba(0,0,0,0.12)');
+      for (let bx = 0; bx < 8; bx++) {
+        const x0 = bx * B, wx = x0 + B * 0.35, ww = B * 0.3, wy = y0 + B * 0.2, wh = B * 0.6;
+        rect(wx - 4, wy - 7, ww + 8, 5, 'rgba(255,255,255,0.55)'); // moulded lintel
+        rect(wx - 3, wy + wh, ww + 6, 4, 'rgba(0,0,0,0.18)');       // sill shadow
+        const st = rand();
+        glass(wx, wy, ww, wh, litP(rand, 0.2), '#56606b');
+        rect(wx + ww / 2 - 1, wy, 2, wh, '#e7e5e4');
+        rect(wx, wy + wh * 0.42, ww, 2, '#e7e5e4');
+        const louvre = (sx, sw) => {
+          rect(sx, wy, sw, wh, shutter);
+          for (let k = 0; k < 14; k++) rect(sx, wy + (k * wh) / 14, sw, 2, 'rgba(0,0,0,0.22)');
+        };
+        if (st < 0.22) { louvre(wx, ww / 2); louvre(wx + ww / 2, ww / 2); } // closed
+        else if (st < 0.32) louvre(wx, ww / 2);                                // half closed
+        if (st >= 0.22) { louvre(wx - ww * 0.47, ww * 0.45); louvre(wx + ww * 1.02, ww * 0.45); }
+        if ((fy + bx) % 3 === 0) {
+          rect(wx - ww * 0.3, wy + wh - 3, ww * 1.6, 5, '#2a2d31');
+          for (let k = 0; k <= 10; k++) rect(wx - ww * 0.3 + (k * ww * 1.6) / 10, wy + wh * 0.74, 2, wh * 0.26, '#2a2d31');
+          rect(wx - ww * 0.3, wy + wh * 0.74, ww * 1.6, 2, '#2a2d31');
         }
       }
     }
+  });
+  // 1970s Monte-Carlo apartment tower: deep balconies, glass railings, striped awnings
+  const tower = (seed) => mk(seed, ({ a, rand, glass, rect, B, S }) => {
+    const awn = ['#b45309', '#1e3a8a', '#0f766e', '#e7e5e4', '#9f1239'];
+    for (let fy = 0; fy < 8; fy++) {
+      const y0 = fy * B;
+      rect(0, y0, S, B, 'rgba(0,0,0,0.07)');            // recessed wall behind the balconies
+      for (let bx = 0; bx < 8; bx++) {
+        const x0 = bx * B;
+        glass(x0 + 20, y0 + B * 0.12, B - 32, B * 0.62, litP(rand, 0.18), '#64788c');
+        rect(x0 + 20 + (B - 32) / 2, y0 + B * 0.12, 3, B * 0.62, '#d6d3d1');
+        if (rand() < 0.35) {
+          const c = awn[Math.floor(rand() * awn.length)];
+          for (let k = 0; k < 8; k++) rect(x0 + 16 + k * ((B - 24) / 8), y0 + B * 0.1, (B - 24) / 8, B * 0.16, k % 2 ? '#f5f5f4' : c);
+        }
+      }
+      rect(0, y0 + B * 0.76, S, B * 0.16, 'rgba(203,213,225,0.55)'); // glass railing
+      rect(0, y0 + B * 0.76, S, 3, '#e7e5e4');
+      rect(0, y0 + B * 0.92, S, B * 0.08, '#f5f5f4');                 // balcony slab edge
+      rect(0, y0 + B - 2, S, 2, 'rgba(0,0,0,0.25)');
+      for (let bx = 0; bx < 8; bx += 2) rect(bx * B, y0 + B * 0.76, 4, B * 0.24, '#cbd5e1');
+    }
+  });
+  // Curtain-wall office tower: storey-high glass, mullions, dark spandrel band per floor
+  const curtain = (seed, tone) => mk(seed, ({ a, rand, glass, rect, B, S }) => {
+    for (let fy = 0; fy < 8; fy++) {
+      const y0 = fy * B;
+      const floorLit = rand() < 0.3;
+      for (let bx = 0; bx < 8; bx++) {
+        const x0 = bx * B;
+        const lit = floorLit ? (rand() < 0.8 ? 0.8 : 0) : litP(rand, 0.08);
+        glass(x0 + 16, y0, B / 2 - 18, B * 0.8, lit, tone);
+        glass(x0 + B / 2 + 2, y0, B / 2 - 4, B * 0.8, lit, tone);
+        rect(x0 + B / 2 - 2, y0, 4, B * 0.8, '#94a3b8');
+        rect(x0 + 12, y0, 4, B, '#94a3b8');
+      }
+      rect(0, y0 + B * 0.8, S, B * 0.2, '#334155');
+      rect(0, y0 + B * 0.8, S, 3, '#cbd5e1');
+    }
+  });
+  // Offices / hotels with horizontal ribbon windows between concrete bands and slim fins
+  const ribbon = (seed) => mk(seed, ({ a, rand, glass, rect, B, S }) => {
+    for (let fy = 0; fy < 8; fy++) {
+      const y0 = fy * B;
+      const floorLit = rand() < 0.22;
+      for (let bx = 0; bx < 8; bx++) glass(bx * B + 16, y0 + B * 0.22, B - 16, B * 0.52, floorLit ? 0.75 : litP(rand, 0.1), '#61758a');
+      rect(0, y0 + B * 0.74, S, 4, 'rgba(0,0,0,0.25)');
+      for (let bx = 0; bx < 8; bx++) rect(bx * B + 12, y0 + B * 0.16, 6, B * 0.62, '#e2e8f0');
+    }
+  });
+  // Residential block: punched windows, small balconies, a few AC units
+  const resi = (seed) => mk(seed, ({ a, rand, glass, rect, B, S }) => {
+    for (let fy = 0; fy < 8; fy++) {
+      const y0 = fy * B;
+      rect(0, y0 + B - 5, S, 5, 'rgba(0,0,0,0.1)');
+      for (let bx = 0; bx < 8; bx++) {
+        const x0 = bx * B;
+        const big = bx % 3 === 1;
+        const ww = big ? B * 0.55 : B * 0.34, wx = x0 + (B - ww) / 2 + 6, wy = y0 + B * (big ? 0.16 : 0.24), wh = B * (big ? 0.7 : 0.44);
+        glass(wx, wy, ww, wh, litP(rand, 0.2), '#58687a');
+        rect(wx - 3, wy - 3, ww + 6, 3, 'rgba(0,0,0,0.25)');
+        if (big) {
+          rect(wx - 6, wy + wh * 0.62, ww + 12, wh * 0.38, 'rgba(226,232,240,0.85)');
+          rect(wx - 6, wy + wh * 0.62, ww + 12, 3, '#475569');
+        } else if (rand() < 0.2) rect(wx + ww * 0.15, wy + wh + 6, ww * 0.7, 14, '#d6d3d1');
+      }
+    }
+  });
+  // Ground-floor strip (1 floor, FACADE_GF tall): shop fronts with awnings, doors and signs
+  const shops = (seed, riviera) => mk(seed, ({ a, e, r, rand, glass, rect, B, w, h }) => {
+    rect(0, h - 14, w, 14, riviera ? '#a8a29e' : '#64748b');           // stone / steel plinth
+    for (let bx = 0; bx < 8; bx++) {
+      const x0 = bx * B;
+      const door = rand() < 0.25;
+      const gx = x0 + 18, gw = B - 30, gy = h * 0.32, gh = h * 0.6;
+      glass(gx, gy, gw, gh, 0, riviera ? '#4b5563' : '#5b6f84');
+      if (rand() < 0.75) { rect(gx, gy, gw, gh, `rgba(255,205,140,${(0.45 + rand() * 0.5).toFixed(2)})`, e); }
+      rect(gx - 4, gy - 4, gw + 8, 4, '#1f2937');
+      rect(gx - 4, gy, 4, gh, '#1f2937'); rect(gx + gw, gy, 4, gh, '#1f2937');
+      if (door) rect(gx + gw * 0.36, gy + gh * 0.08, gw * 0.28, gh * 0.92, '#111827');
+      if (riviera && rand() < 0.7) {
+        const c = ['#14532d', '#7f1d1d', '#1e3a8a', '#44403c', '#b45309'][Math.floor(rand() * 5)];
+        for (let k = 0; k < 6; k++) rect(gx - 6 + k * ((gw + 12) / 6), h * 0.12, (gw + 12) / 6, h * 0.16, k % 2 && rand() < 0.6 ? '#f5f5f4' : c);
+        rect(gx - 6, h * 0.28, gw + 12, 3, 'rgba(0,0,0,0.35)');
+      } else {
+        rect(gx, h * 0.14, gw, h * 0.12, ['#0f172a', '#e7e5e4', '#1e293b', '#7c2d12'][Math.floor(rand() * 4)]);
+        if (rand() < 0.5) rect(gx + gw * 0.2, h * 0.17, gw * 0.6, h * 0.05, 'rgba(255,240,210,0.9)', e);
+      }
+    }
+  }, S, B);
+
+  if (style === 'riviera') {
+    return {
+      variants: [belle(0.31, '#3f6b4a', false), belle(0.57, '#7c5a3c', true), tower(0.83)],
+      shop: shops(0.19, true)
+    };
   }
-  const make = (c) => {
-    const t = new THREE.CanvasTexture(c);
-    t.wrapS = t.wrapT = THREE.RepeatWrapping;
-    t.colorSpace = THREE.SRGBColorSpace;
-    return t;
+  return {
+    variants: [curtain(0.77, '#6f8aa6'), ribbon(0.44), resi(0.62)],
+    shop: shops(0.91, false)
   };
-  return { map: make(wall), emissiveMap: make(lit) };
+}
+
+// Pick a facade variant: Riviera = [belle-green, belle-brown, tower]; modern = [curtain, ribbon, residential]
+function facadeVariant(style, h, rnd) {
+  if (style === 'riviera') return h >= 24 ? (rnd < 0.75 ? 2 : 1) : rnd < 0.45 ? 0 : rnd < 0.88 ? 1 : 2;
+  if (h >= 30) return rnd < 0.65 ? 0 : 1;
+  if (h < 12) return 2;
+  return rnd < 0.3 ? 0 : rnd < 0.6 ? 1 : 2;
+}
+
+function facadeMat(t, vertexColors = false) {
+  const m = new THREE.MeshToonMaterial({
+    map: t.map, emissiveMap: t.emissiveMap, emissive: 0xffffff, emissiveIntensity: 0,
+    gradientMap: toonGradientMap, vertexColors, side: vertexColors ? THREE.DoubleSide : THREE.FrontSide
+  });
+  m.userData.pbr = { roughnessMap: t.rmMap, metalnessMap: t.rmMap };
+  nightEmissiveMats.push(m);
+  return m;
 }
 
 // Box with UVs in world units so windows keep the same size on every building
@@ -2640,11 +2848,7 @@ function makeBuildingGeo(w, h, d) {
 }
 
 function buildCityBlocks(items, style, palette, opts = {}) {
-  const { map, emissiveMap } = makeFacadeTextures(style);
-  const mat = new THREE.MeshToonMaterial({
-    map, emissiveMap, emissive: 0xffffff, emissiveIntensity: 0, gradientMap: toonGradientMap
-  });
-  nightEmissiveMats.push(mat);
+  const mats = makeFacadeSet(style).variants.map((t) => facadeMat(t));
   const floorsList = opts.floors || [3, 5, 8];
   const widths = opts.widths || [8, 12];
   const buckets = new Map();
@@ -2653,8 +2857,9 @@ function buildCityBlocks(items, style, palette, opts = {}) {
     const floors = floorsList[Math.floor(r() * floorsList.length)];
     const wi = widths[Math.floor(r() * widths.length)];
     const di = widths[Math.floor(r() * widths.length)];
-    const key = `${wi}x${di}x${floors}`;
-    if (!buckets.has(key)) buckets.set(key, { wi, di, h: floors * 3.2 + 0.4, list: [] });
+    const vi = facadeVariant(style, floors * 3.2, r());
+    const key = `${wi}x${di}x${floors}x${vi}`;
+    if (!buckets.has(key)) buckets.set(key, { wi, di, vi, h: floors * 3.2 + 0.4, list: [] });
     buckets.get(key).list.push({ ...it, rot: it.rot ?? r() * Math.PI, color: palette[Math.floor(r() * palette.length)], roofType: r() });
   });
   const col = new THREE.Color();
@@ -2663,7 +2868,7 @@ function buildCityBlocks(items, style, palette, opts = {}) {
   const acMat = new THREE.MeshToonMaterial({ color: 0xd6d3d1, gradientMap: toonGradientMap });
   const hipRoofs = [], flatRoofs = [];
   for (const b of buckets.values()) {
-    const im = addInstanced(makeBuildingGeo(b.wi, b.h, b.di), mat, b.list, (dm, it) => {
+    const im = addInstanced(makeBuildingGeo(b.wi, b.h, b.di), mats[b.vi], b.list, (dm, it) => {
       dm.position.set(it.x, it.y || 0, it.z);
       dm.rotation.set(0, it.rot, 0);
       dm.scale.setScalar(1);
@@ -2701,6 +2906,7 @@ function buildLayeredTrees(items, kind) {
   if (!items.length) return;
   const trunkMat = new THREE.MeshToonMaterial({ color: 0x5b3a24, gradientMap: toonGradientMap });
   const leafMat = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap });
+  nightDimMats.push(leafMat);
   const palettes = {
     pine: [0x166534, 0x14532d, 0x15803d, 0x1d6b3a],
     broadleaf: [0x4d7c0f, 0x3f6212, 0x65a30d, 0x15803d],
@@ -2722,7 +2928,7 @@ function buildLayeredTrees(items, kind) {
   addInstanced(new THREE.CylinderGeometry(0.3, 0.5, 1, 5), trunkMat, items, (d, it) => {
     const s = sc(it);
     const h = kind === 'pine' ? 3 : 3.6;
-    d.position.set(it.x, (h * s) / 2, it.z);
+    d.position.set(it.x, (it.y || 0) + (h * s) / 2, it.z);
     d.rotation.set(0, 0, 0);
     d.scale.set(s, h * s, s);
   });
@@ -2731,7 +2937,7 @@ function buildLayeredTrees(items, kind) {
     tiers.forEach(([rad, h, y], k) => {
       const im = addInstanced(new THREE.ConeGeometry(rad, h, 7), leafMat, items, (d, it) => {
         const s = sc(it);
-        d.position.set(it.x, y * s, it.z);
+        d.position.set(it.x, (it.y || 0) + y * s, it.z);
         d.rotation.set(0, it.r * 6 + k, 0);
         d.scale.setScalar(s);
       });
@@ -2744,7 +2950,7 @@ function buildLayeredTrees(items, kind) {
         const s = sc(it);
         const a = it.r * 6.28;
         const rx = ox * Math.cos(a) - oz * Math.sin(a), rz = ox * Math.sin(a) + oz * Math.cos(a);
-        d.position.set(it.x + rx * s, oy * s, it.z + rz * s);
+        d.position.set(it.x + rx * s, (it.y || 0) + oy * s, it.z + rz * s);
         d.rotation.set(it.r * 2, it.r * 5 + k, 0);
         d.scale.setScalar(s);
       });
@@ -2752,7 +2958,7 @@ function buildLayeredTrees(items, kind) {
     });
     if (kind === 'sakura') {
       // fallen petals under each cherry tree
-      const petalMat = new THREE.MeshBasicMaterial({ color: 0xfbcfe8, transparent: true, opacity: 0.75, depthWrite: false });
+      const petalMat = new THREE.MeshStandardMaterial({ color: 0xfbcfe8, roughness: 0.9, transparent: true, opacity: 0.75, depthWrite: false });
       addInstanced(new THREE.CircleGeometry(3.6, 10), petalMat, items, (d, it) => {
         d.position.set(it.x, -0.18, it.z);
         d.rotation.set(-Math.PI / 2, 0, it.r * 6);
@@ -2766,6 +2972,7 @@ function buildPalms(items) {
   if (!items.length) return;
   const trunkMat = new THREE.MeshToonMaterial({ color: 0x8b5a3c, gradientMap: toonGradientMap });
   const frondMat = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap, side: THREE.DoubleSide });
+  nightDimMats.push(frondMat);
   const s = (it) => 0.85 + it.r * 0.4;
   // two-segment leaning trunk
   for (let seg = 0; seg < 2; seg++) {
@@ -2989,6 +3196,8 @@ function buildLandMask(halfWidth, landCol, edgeCol) {
     ctx.stroke();
   };
   const cc = colC.getContext('2d');
+  cc.fillStyle = '#ffffff'; // white = leave the terrain's own vertex colour where there is no city
+  cc.fillRect(0, 0, S, S);
   stroke(cc, halfWidth * 2 + 6, edgeCol);
   stroke(cc, halfWidth * 2, landCol);
   const ac = alphaC.getContext('2d');
@@ -3002,6 +3211,8 @@ function buildLandMask(halfWidth, landCol, edgeCol) {
   map.colorSpace = THREE.SRGBColorSpace;
   const alphaMap = new THREE.CanvasTexture(alphaC);
   const size = S / k;
+  map.anisotropy = 8;
+  state.landMask = { map, alphaC, x0, z0, size, S };
   const land = new THREE.Mesh(
     new THREE.PlaneGeometry(size, size),
     new THREE.MeshToonMaterial({ map, alphaMap, alphaTest: 0.5, gradientMap: toonGradientMap })
@@ -3225,13 +3436,16 @@ function buildBiome(biome) {
     const tCrown = new THREE.Mesh(new THREE.CylinderGeometry(9.5, 5.2, 7.5, 8), new THREE.MeshToonMaterial({ color: 0xf8fafc, gradientMap: toonGradientMap }));
     tCrown.position.y = 43.5;
     addOutlineShell(tCrown, 1.04);
-    const tRing1 = new THREE.Mesh(new THREE.TorusGeometry(9.6, 0.45, 6, 16), new THREE.MeshBasicMaterial({ color: 0xe10600 }));
+    const tRing1Mat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.4, metalness: 0.3, emissive: 0xe10600, emissiveIntensity: 0 });
+    const tRing2Mat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.4, metalness: 0.3, emissive: 0x38bdf8, emissiveIntensity: 0 });
+    nightEmissiveMats.push(tRing1Mat, tRing2Mat);
+    const tRing1 = new THREE.Mesh(new THREE.TorusGeometry(9.6, 0.45, 6, 16), tRing1Mat);
     tRing1.rotation.x = Math.PI / 2;
     tRing1.position.y = 46.8;
-    const tRing2 = new THREE.Mesh(new THREE.TorusGeometry(6.8, 0.35, 6, 16), new THREE.MeshBasicMaterial({ color: 0x38bdf8 }));
+    const tRing2 = new THREE.Mesh(new THREE.TorusGeometry(6.8, 0.35, 6, 16), tRing2Mat);
     tRing2.rotation.x = Math.PI / 2;
     tRing2.position.y = 39.2;
-    const tSpire = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.6, 14, 6), new THREE.MeshBasicMaterial({ color: 0xe10600 }));
+    const tSpire = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.6, 14, 6), new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.5, metalness: 0.4 }));
     tSpire.position.y = 54;
     towerGrp.add(tShaft, tCrown, tRing1, tRing2, tSpire);
     worldGroup.add(towerGrp);
@@ -3247,7 +3461,7 @@ function buildBiome(biome) {
     sea.position.y = -0.4;
     worldGroup.add(sea);
     animatedProps.push((t) => { sea.material.map.offset.set(t * 0.004, t * 0.0025); });
-    buildLandMask(TRACK_HALF_W + 62, '#d6cfc2', '#78716c');
+    buildLandMask(state.osm ? TRACK_HALF_W + 14 : TRACK_HALF_W + 62, '#d6cfc2', '#78716c');
 
     // Pastel Monte-Carlo apartment blocks: shuttered windows, balconies, terracotta roofs
     const pastel = [0xfde2c8, 0xfcd5ce, 0xf6e7b4, 0xe8d5c4, 0xfff1e6, 0xf2c6a0, 0xd9e7f5, 0xfecaca];
@@ -3258,14 +3472,24 @@ function buildBiome(biome) {
     buildCityBlocks(blocks, 'riviera', pastel, { floors: [3, 4, 6, 8], widths: [8, 11] });
     buildPalms(scatterNearTrack(40, TRACK_HALF_W + 9, TRACK_HALF_W + 13, 21));
 
-    // Superyachts moored out in the harbour
+    // Superyachts moored out in the open harbour water (verified against land mask + hills)
     const yachts = [];
-    for (let i = 0; i < 400 && yachts.length < 26; i++) {
-      const p = sampleTrack(i / 400);
+    const LM = state.landMask;
+    const lmAlpha = LM ? LM.alphaC.getContext('2d').getImageData(0, 0, LM.S, LM.S).data : null;
+    const isWater = (x, z) => {
+      if (terrainHeight(x, z, 'harbor') > 0) return false;
+      if (!LM) return true;
+      const px = Math.floor(((x - LM.x0) / LM.size) * LM.S);
+      const py = Math.floor(((z - LM.z0) / LM.size) * LM.S);
+      if (px < 0 || py < 0 || px >= LM.S || py >= LM.S) return true;
+      return lmAlpha[(py * LM.S + px) * 4] < 64;
+    };
+    for (let i = 0; i < 500 && yachts.length < 32; i++) {
+      const p = sampleTrack(i / 500);
       for (const side of [-1, 1]) {
-        const d = TRACK_HALF_W + 78 + (i % 5) * 9;
+        const d = TRACK_HALF_W + (state.osm ? 26 : 78) + (i % 7) * 14;
         const wx = p.x + p.nx * side * d, wz = p.z + p.nz * side * d;
-        if (isClearOfTrack(wx, wz, TRACK_HALF_W + 72) && yachts.every((y) => Math.hypot(y.x - wx, y.z - wz) > 22)) {
+        if (isClearOfTrack(wx, wz, TRACK_HALF_W + 22) && isWater(wx, wz) && yachts.every((y) => Math.hypot(y.x - wx, y.z - wz) > 24)) {
           yachts.push({ x: wx, z: wz, r: (i * 0.137) % 1, a: Math.atan2(p.tx, p.tz) });
         }
       }
@@ -3340,7 +3564,22 @@ function buildBiome(biome) {
       d.scale.setScalar(1);
     }, false);
 
-    // Casino de Monte-Carlo near Casino Square
+    // Casino de Monte-Carlo: add its signature copper domes onto the real OSM Casino footprint
+    if (state.osm) {
+      const cb = state.osm.buildings.find((b) => b.n && /casino/i.test(b.n));
+      if (cb) {
+        const domeMat = new THREE.MeshStandardMaterial({ color: 0x3b7a57, roughness: 0.45, metalness: 0.35 });
+        let gnd = Infinity;
+        for (const q of cb.poly) gnd = Math.min(gnd, terrainMeshHeight(q.x, q.z, 'harbor'));
+        const topY = Math.max(-0.3, gnd) + osmHeight(cb, 'harbor', 0.5);
+        for (const dx of [-8, 8]) {
+          const dome = new THREE.Mesh(new THREE.SphereGeometry(3.4, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), domeMat);
+          dome.position.set(cb.c[0] + dx, topY, cb.c[1]);
+          worldGroup.add(dome);
+        }
+      }
+    }
+    // Fallback Casino de Monte-Carlo when no OSM data
     const cp = sampleTrack(0.215);
     for (const side of state.osm ? [] : [-1, 1]) {
       const wx = cp.x + cp.nx * side * (TRACK_HALF_W + 22), wz = cp.z + cp.nz * side * (TRACK_HALF_W + 22);
@@ -3441,7 +3680,7 @@ function buildBiome(biome) {
     deck.position.set(-4, 13, 0);
     deck.castShadow = true;
     addOutlineShell(deck, 1.03);
-    const rail = new THREE.Mesh(new THREE.BoxGeometry(TRACK_HALF_W * 2 + 10, 1.2, 0.3), new THREE.MeshBasicMaterial({ color: 0xe10600 }));
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(TRACK_HALF_W * 2 + 10, 1.2, 0.3), new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45, metalness: 0.2 }));
     rail.position.set(-4, 14.3, 5);
     const pylon = new THREE.Mesh(new THREE.BoxGeometry(2.2, 13, 10), deckMat);
     pylon.position.set(-(TRACK_HALF_W + 8), 6.5, 0);
@@ -3496,7 +3735,9 @@ function buildBiome(biome) {
       }
       ferrisWheel = new THREE.Group();
       ferrisWheel.position.y = 28;
-      const rim = new THREE.Mesh(new THREE.TorusGeometry(22, 0.6, 6, 40), new THREE.MeshBasicMaterial({ color: 0xe10600 }));
+      const rimMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45, metalness: 0.3, emissive: 0xef4444, emissiveIntensity: 0 });
+      nightEmissiveMats.push(rimMat);
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(22, 0.6, 6, 40), rimMat);
       ferrisWheel.add(rim);
       const cabinColors = [0xfacc15, 0x38bdf8, 0xf472b6, 0x22c55e, 0xf97316, 0xa78bfa];
       for (let k = 0; k < 24; k++) {
@@ -3515,6 +3756,26 @@ function buildBiome(biome) {
   }
 
   buildOsmCity(biome);
+  // Populate real OSM parks and gardens with trees so green spaces aren't flat polygons
+  if (state.osm && biome !== 'desert') {
+    const parkTrees = [];
+    const rnd = seededRand(0.61);
+    const hasT = !!TERRAIN_STYLE[biome];
+    for (const a of state.osm.areas) {
+      if (a.k !== 'park' || a.pts.length < 3 || parkTrees.length >= 160) continue;
+      let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+      for (const q of a.pts) { x0 = Math.min(x0, q.x); x1 = Math.max(x1, q.x); z0 = Math.min(z0, q.z); z1 = Math.max(z1, q.z); }
+      const nTry = Math.min(10, Math.max(2, Math.floor(((x1 - x0) * (z1 - z0)) / 360)));
+      for (let k = 0; k < nTry && parkTrees.length < 160; k++) {
+        const tx = x0 + rnd() * (x1 - x0), tz = z0 + rnd() * (z1 - z0);
+        if (!pointInPoly(tx, tz, a.pts)) continue;
+        if (!isClearOfTrack(tx, tz, TRACK_HALF_W + 9) || isInsideBuilding(tx, tz, 3) || (PITL.ok && inPitZone(tx, tz))) continue;
+        const ty = hasT ? Math.max(0, terrainMeshHeight(tx, tz, biome)) : 0;
+        parkTrees.push({ x: tx, z: tz, y: ty, r: rnd() });
+      }
+    }
+    if (parkTrees.length) buildLayeredTrees(parkTrees, biome === 'park' ? 'sakura' : 'broadleaf');
+  }
   buildTerrain(biome);
   buildHorizon(biome);
 }
@@ -4260,14 +4521,15 @@ function applyTheme(theme) {
   if (circuitToonGroup) circuitToonGroup.visible = isToonLook;
   if (circuitNightGroup) circuitNightGroup.visible = isNight || isStorm;
   if (starPoints) starPoints.visible = isNight;
-  worldGroundNight.visible = (isNight || isStorm) && CIRCUITS[state.circuit].biome !== 'harbor';
+  worldGroundNight.visible = !REAL && (isNight || isStorm) && CIRCUITS[state.circuit].biome !== 'harbor';
   const glow = isNight ? 0.85 : isStorm ? 0.5 : isSunset ? 0.25 : 0;
   for (const m of nightEmissiveMats) m.emissiveIntensity = glow;
   updateHorizonColors();
   state.sunBase = sunLight.intensity;
   state.hemiBase = hemiLight.intensity;
-  for (const m of nightDimMats) m.color.set(isNight ? 0x2a2f45 : isStorm ? 0x9aa3b5 : 0xffffff);
-  gridHelper.visible = isNight;
+  const dimCol = REAL ? (isNight ? 0x6c7794 : isStorm ? 0xb4bcc8 : 0xffffff) : (isNight ? 0x2a2f45 : isStorm ? 0x9aa3b5 : 0xffffff);
+  for (const m of nightDimMats) m.color.set(dimCol);
+  gridHelper.visible = isNight && !REAL;
   if (rainLines) rainLines.visible = isStorm;
   if (sprayPoints) sprayPoints.visible = isStorm;
 
@@ -5799,7 +6061,7 @@ function updateCamera(dt) {
   if (dbgCam) {
     // Debug-only fixed camera in the player car's frame: [right, up, forward]
     const rx = Math.cos(p.heading), rz = -Math.sin(p.heading);
-    const at = (v) => new THREE.Vector3(p.wx + rx * v[0] + fx * v[2], py + v[1], p.wz + rz * v[0] + fz * v[2]);
+    const at = (v) => dbgCam.abs ? new THREE.Vector3(v[0], v[1], v[2]) : new THREE.Vector3(p.wx + rx * v[0] + fx * v[2], py + v[1], p.wz + rz * v[0] + fz * v[2]);
     camera.position.copy(at(dbgCam.pos));
     camera.lookAt(at(dbgCam.look));
     return;
