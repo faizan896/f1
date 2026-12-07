@@ -2172,15 +2172,31 @@ function buildTracksideLandmarks() {
   }
   buildCatchFence(fenceSegs);
 
-  // 6. FIA digital marshal light panels on slim posts in front of the barrier, facing oncoming cars.
-  //    They stay dark unless a flag is shown, like the real ones.
+  // 6. FIA digital marshal light panels + Stage 7 trackside marshals in orange overalls with live flags.
+  //    Panels stay dark unless a flag is active (start green, yellow for slow car, chequered at finish).
   const panelCount = Math.max(10, Math.round(state.trackLen / 110));
   const panelMat = new THREE.MeshStandardMaterial({ color: 0x23272f, roughness: 0.5, metalness: 0.4 });
+  const mSuitMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.82 });
+  const mDarkMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.78 });
+  const mSkinMat = new THREE.MeshStandardMaterial({ color: 0xe0ac69, roughness: 0.7 });
+  const mCapMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.55 });
+  const mPoleMat = new THREE.MeshStandardMaterial({ color: 0xd1d5db, roughness: 0.4, metalness: 0.6 });
+  // Chequered flag canvas texture for race finish
+  const chkC = document.createElement('canvas');
+  chkC.width = 64; chkC.height = 48;
+  const chkCtx = chkC.getContext('2d');
+  for (let r = 0; r < 6; r++) for (let c = 0; c < 8; c++) {
+    chkCtx.fillStyle = (r + c) % 2 ? '#111827' : '#f8fafc';
+    chkCtx.fillRect(c * 8, r * 8, 8, 8);
+  }
+  const chkTex = new THREE.CanvasTexture(chkC);
+  chkTex.colorSpace = THREE.SRGBColorSpace;
+  const marshalPosts = [];
   for (let i = 0; i < panelCount; i++) {
-    const u = (i / panelCount + 0.04) % 1;
+    const u = (i / panelCount + 0.015) % 1;
     const p = sampleTrack(u);
     const side = i % 2 === 0 ? -1 : 1;
-    const dist = TRACK_HALF_W + 4.5;
+    const dist = TRACK_HALF_W + 5.6;
     const mx = p.x + p.nx * side * dist;
     const mz = p.z + p.nz * side * dist;
     if (!isClearOfTrack(mx, mz, TRACK_HALF_W + 2) || inPitZone(mx, mz)) continue;
@@ -2196,7 +2212,100 @@ function buildTracksideLandmarks() {
     mLed.position.y = 2.6;
     marshalLedMats.push(mLedMat);
     mp.add(mPost, mFrame, mLed);
+
+    // Human FIA trackside marshal standing behind the barrier beside the panel, facing the track
+    const mg = new THREE.Group();
+    mg.position.set(0, 0, -1.25);
+    mg.rotation.y = side > 0 ? -Math.PI / 2 : Math.PI / 2;
+    const legL = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.075, 0.78, 6), mSuitMat);
+    legL.position.set(-0.11, 0.44, 0);
+    const legR = legL.clone(); legR.position.x = 0.11;
+    const bootL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.12, 0.24), mDarkMat);
+    bootL.position.set(-0.11, 0.06, 0.04);
+    const bootR = bootL.clone(); bootR.position.x = 0.11;
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.56, 0.24), mSuitMat);
+    torso.position.set(0, 1.12, 0);
+    const belt = new THREE.Mesh(new THREE.BoxGeometry(0.43, 0.08, 0.25), mDarkMat);
+    belt.position.set(0, 0.86, 0);
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.13, 7, 6), mSkinMat);
+    head.position.set(0, 1.56, 0);
+    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.135, 0.14, 0.09, 7), mCapMat);
+    cap.position.set(0, 1.64, 0);
+    const armL = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.055, 0.54, 5), mSuitMat);
+    armL.position.set(-0.27, 1.12, 0);
+    armL.rotation.z = 0.12;
+    // Flag arm pivot at right shoulder
+    const armPiv = new THREE.Group();
+    armPiv.position.set(0.26, 1.34, 0);
+    const armR = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.055, 0.54, 5), mSuitMat);
+    armR.position.set(0, -0.24, 0.04);
+    armR.rotation.x = -0.3;
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 1.15, 5), mPoleMat);
+    pole.position.set(0, -0.45, 0.58);
+    pole.rotation.x = Math.PI * 0.42;
+    const flagMat = new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.7, side: THREE.DoubleSide });
+    const flagGeo = new THREE.PlaneGeometry(0.76, 0.52, 4, 1);
+    flagGeo.translate(0.38, 0, 0);
+    const flagMesh = new THREE.Mesh(flagGeo, flagMat);
+    flagMesh.position.set(0, -0.58, 0.92);
+    flagMesh.rotation.y = Math.PI / 2;
+    armPiv.add(armR, pole, flagMesh);
+    mg.add(legL, legR, bootL, bootR, torso, belt, head, cap, armL, armPiv);
+    mp.add(mg);
     worldGroup.add(mp);
+    marshalPosts.push({
+      x: mx, z: mz, idx: i, mLedMat, armPiv, flagMesh, flagMat,
+      basePos: flagGeo.attributes.position.array.slice(),
+      mode: 'idle'
+    });
+  }
+  if (marshalPosts.length) {
+    animatedProps.push((t) => {
+      const finished = state.phase === 'finished';
+      const startGreen = state.phase === 'racing' && (state.raceTime || 0) < 6;
+      const blink = Math.floor(t * 4) % 2 === 0;
+      for (let i = 0; i < marshalPosts.length; i++) {
+        const m = marshalPosts[i];
+        let mode = 'idle';
+        if (finished) mode = i === 0 ? 'cheq' : 'green';
+        else if (startGreen) mode = 'green';
+        else if (state.cars) {
+          for (let k = 0; k < state.cars.length; k++) {
+            const c = state.cars[k];
+            if (!c || c.wx == null || c.pit || c.speed >= 14) continue;
+            const dx = c.wx - m.x, dz = c.wz - m.z;
+            if (dx * dx + dz * dz < 6400) { mode = 'yellow'; break; }
+          }
+        }
+        if (mode !== m.mode) {
+          m.mode = mode;
+          if (mode === 'cheq') {
+            m.flagMat.map = chkTex; m.flagMat.color.setHex(0xffffff); m.flagMat.needsUpdate = true;
+          } else {
+            if (m.flagMat.map) { m.flagMat.map = null; m.flagMat.needsUpdate = true; }
+            m.flagMat.color.setHex(mode === 'yellow' ? 0xfacc15 : 0x22c55e);
+          }
+        }
+        if (mode === 'idle') {
+          m.mLedMat.color.setHex(MARSHAL_OFF);
+          m.armPiv.rotation.x = 0.35 + Math.sin(t * 1.4 + i) * 0.04;
+          m.armPiv.rotation.z = 0;
+        } else {
+          const ledCol = mode === 'yellow' ? (blink ? 0xfacc15 : MARSHAL_OFF)
+            : mode === 'cheq' ? (blink ? 0xf8fafc : 0x22c55e) : 0x22c55e;
+          m.mLedMat.color.setHex(ledCol);
+          const wave = Math.sin(t * 8.5 + i * 1.3);
+          m.armPiv.rotation.x = -1.15 + wave * 0.38;
+          m.armPiv.rotation.z = 0.25 + Math.cos(t * 8.5 + i * 1.3) * 0.22;
+          const pa = m.flagMesh.geometry.attributes.position;
+          for (let v = 0; v < pa.count; v++) {
+            const x = m.basePos[v * 3];
+            pa.setZ(v, Math.sin(t * 12 + x * 4.5 + i) * 0.14 * x);
+          }
+          pa.needsUpdate = true;
+        }
+      }
+    });
   }
 }
 
@@ -3344,10 +3453,10 @@ function buildCatchFence(segments) {
 
 // Stepped grandstand with crowd tiers, roof, team flags and a giant screen
 function buildDetailedStand(grp, len, roofColor, crowdMat, pillarMat, withScreen) {
-  const tierMat = new THREE.MeshToonMaterial({ color: 0x94a3b8, gradientMap: toonGradientMap });
+  const tierMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.88 });
+  const riserMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.9 });
   for (let t = 0; t < 4; t++) {
-    const tier = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.5, len), [crowdMat, tierMat, tierMat, tierMat, tierMat, tierMat]);
-    // +x face (crowd) looks at the track side of the group (-x is track)
+    const tier = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.5, len), [riserMat, tierMat, tierMat, tierMat, tierMat, tierMat]);
     tier.rotation.y = Math.PI;
     tier.position.set(-3.6 + t * 2.4, 0.75 + t * 1.5, 0);
     tier.castShadow = true;
@@ -3378,7 +3487,7 @@ function buildDetailedStand(grp, len, roofColor, crowdMat, pillarMat, withScreen
     pole.position.set(-0.4, 11.6, z);
     const flagGeo = new THREE.PlaneGeometry(1.8, 1.1, 6, 1);
     flagGeo.translate(0.9, 0, 0);
-    const flag = new THREE.Mesh(flagGeo, new THREE.MeshBasicMaterial({ color: flagColors[i % flagColors.length], side: THREE.DoubleSide }));
+    const flag = new THREE.Mesh(flagGeo, new THREE.MeshStandardMaterial({ color: flagColors[i % flagColors.length], roughness: 0.72, side: THREE.DoubleSide }));
     flag.position.set(-0.4, 12.6, z);
     flag.rotation.y = Math.PI / 2;
     grp.add(pole, flag);
@@ -3392,10 +3501,89 @@ function buildDetailedStand(grp, len, roofColor, crowdMat, pillarMat, withScreen
       pa.needsUpdate = true;
     });
   }
+  // Stage 7: 3D instanced cheering spectators seated on the 4 stepped tiers
+  const fanCols = [0xe10600, 0xf47600, 0x1e3a8a, 0x27f4d2, 0x229971, 0xf8fafc, 0xfacc15, 0x334155, 0x0ea5e9];
+  const headCols = [0xf1c27d, 0xe0ac69, 0xc68642, 0x8d5524, 0xe10600, 0xf47600, 0x1e3a8a, 0xffffff];
+  const rndF = seededRand((len * 13.7 + (roofColor % 97)) % 1);
+  const fans = [];
+  const stepZ = len > 45 ? 0.92 : 0.8;
+  for (let t = 0; t < 4; t++) {
+    for (const rowOff of [-0.55, 0.45]) {
+      const xBase = -3.7 + t * 2.4 + rowOff;
+      const yBase = 1.5 + t * 1.5 + (rowOff > 0 ? 0.28 : 0);
+      for (let z = -len * 0.46; z <= len * 0.46; z += stepZ) {
+        if (rndF() < 0.16) continue; // realistic occasional empty seats
+        fans.push({
+          x: xBase + (rndF() - 0.5) * 0.2,
+          y: yBase,
+          z: z + (rndF() - 0.5) * 0.18,
+          ph: rndF() * Math.PI * 2,
+          sp: 4.5 + rndF() * 3.5,
+          h: 0.92 + rndF() * 0.16,
+          col: fanCols[Math.floor(rndF() * fanCols.length)],
+          hCol: headCols[Math.floor(rndF() * headCols.length)]
+        });
+      }
+    }
+  }
+  if (fans.length) {
+    const bodyIM = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(0.16, 0.21, 0.56, 6),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86 }),
+      fans.length
+    );
+    const headIM = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(0.135, 6, 5),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.72 }),
+      fans.length
+    );
+    const _cf = new THREE.Color(), _df = new THREE.Object3D();
+    fans.forEach((f, i) => {
+      _cf.setHex(f.col); bodyIM.setColorAt(i, _cf);
+      _cf.setHex(f.hCol); headIM.setColorAt(i, _cf);
+    });
+    bodyIM.instanceColor.needsUpdate = true;
+    headIM.instanceColor.needsUpdate = true;
+    grp.add(bodyIM, headIM);
+    let lastActive = true;
+    const updateFans = (t) => {
+      // Excitement ramps up when player car is near this grandstand
+      let excite = 0;
+      const pc = state.player;
+      if (pc && pc.wx != null) {
+        const dx = pc.wx - grp.position.x, dz = pc.wz - grp.position.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < 180 * 180) excite = Math.max(0, 1 - Math.sqrt(d2) / 180);
+      }
+      if (state.phase === 'finished') excite = Math.max(excite, 0.85);
+      if (excite < 0.02 && !lastActive) return;
+      lastActive = excite >= 0.02;
+      for (let i = 0; i < fans.length; i++) {
+        const f = fans[i];
+        const hop = excite > 0.02 ? Math.max(0, Math.sin(t * f.sp + f.ph + f.z * 0.22)) * (0.06 + excite * 0.24) : 0;
+        const bh = 0.56 * f.h;
+        _df.position.set(f.x, f.y + bh * 0.5 + hop, f.z);
+        _df.rotation.set(0, 0, Math.sin(t * 2.5 + f.ph) * 0.06 * (0.3 + excite));
+        _df.scale.set(1, f.h, 1);
+        _df.updateMatrix();
+        bodyIM.setMatrixAt(i, _df.matrix);
+        _df.position.set(f.x, f.y + bh + 0.14 + hop * 1.15, f.z);
+        _df.rotation.set(0, 0, 0);
+        _df.scale.setScalar(1);
+        _df.updateMatrix();
+        headIM.setMatrixAt(i, _df.matrix);
+      }
+      bodyIM.instanceMatrix.needsUpdate = true;
+      headIM.instanceMatrix.needsUpdate = true;
+    };
+    updateFans(0);
+    animatedProps.push(updateFans);
+  }
   if (withScreen) {
     const screenTex = makeSignTexture('LIVE', '#020617', '#38bdf8', '#e10600');
     const scr = new THREE.Mesh(new THREE.BoxGeometry(0.5, 5, 9), [
-      new THREE.MeshBasicMaterial({ map: screenTex }), pillarMat, pillarMat, pillarMat, pillarMat, pillarMat
+      new THREE.MeshStandardMaterial({ map: screenTex, emissiveMap: screenTex, emissive: 0xffffff, emissiveIntensity: 0.55, roughness: 0.4 }),
+      pillarMat, pillarMat, pillarMat, pillarMat, pillarMat
     ]);
     scr.rotation.y = Math.PI;
     scr.position.set(5.2, 13.5, len * 0.5 - 6);
@@ -6072,23 +6260,104 @@ function buildTvStations() {
     const p = sampleTrack(s / L);
     const outside = -(Math.sign(p.kWide || p.kc || 1) || 1);
     for (const side of [outside, -outside]) {
-      const off = TRACK_HALF_W + 15 + rnd() * 8;
+      const off = TRACK_HALF_W + 9.5 + rnd() * 3.5;
       const x = p.x + p.nx * side * off, z = p.z + p.nz * side * off;
-      if (!isClearOfTrack(x, z, TRACK_HALF_W + 11) || isInsideBuilding(x, z, 3)) continue;
-      tvStations.push({ s, x, z, h: 5.5 + rnd() * 5, ground: p.y || 0 });
+      if (!isClearOfTrack(x, z, TRACK_HALF_W + 7.5) || isInsideBuilding(x, z, 3) || inPitZone(x, z)) continue;
+      tvStations.push({ s, x, z, h: 7.5 + rnd() * 4, ground: p.y || 0 });
       break;
     }
   }
-  tvStations.forEach((t) => { t.y = t.ground + t.h + 1.6; });
-  const scaffMat = new THREE.MeshToonMaterial({ color: 0x9ca3af, gradientMap: toonGradientMap });
-  const deckMat = new THREE.MeshToonMaterial({ color: 0x1f2937, gradientMap: toonGradientMap });
-  const camMat = new THREE.MeshToonMaterial({ color: 0x111827, gradientMap: toonGradientMap });
-  const opMat = new THREE.MeshToonMaterial({ color: 0xf97316, gradientMap: toonGradientMap });
-  nightDimMats.push(scaffMat, deckMat, camMat, opMat);
-  addInstanced(new THREE.BoxGeometry(1, 1, 1), scaffMat, tvStations, (d, t) => { d.position.set(t.x, t.ground + t.h / 2, t.z); d.rotation.set(0, 0, 0); d.scale.set(1.8, t.h, 1.8); });
-  addInstanced(new THREE.BoxGeometry(2.6, 0.2, 2.6), deckMat, tvStations, (d, t) => { d.position.set(t.x, t.ground + t.h + 0.1, t.z); d.rotation.set(0, 0, 0); d.scale.setScalar(1); });
-  addInstanced(new THREE.BoxGeometry(0.4, 0.4, 0.9), camMat, tvStations, (d, t) => { d.position.set(t.x, t.ground + t.h + 1.5, t.z); d.rotation.set(0, t.s, 0); d.scale.setScalar(1); });
-  addInstanced(new THREE.CapsuleGeometry(0.28, 0.9, 3, 6), opMat, tvStations, (d, t) => { d.position.set(t.x + 0.7, t.ground + t.h + 0.8, t.z); d.rotation.set(0, 0, 0); d.scale.setScalar(1); });
+  tvStations.forEach((t) => { t.y = t.ground + t.h + 1.85; });
+  const scaffMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.45, metalness: 0.65 });
+  const deckMat = new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.72, metalness: 0.35 });
+  const camMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.4, metalness: 0.5 });
+  const lensMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.2, metalness: 0.8 });
+  const vestMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.82 });
+  const pantsMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.85 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xe0ac69, roughness: 0.7 });
+  const legGeo = new THREE.CylinderGeometry(0.06, 0.06, 1, 5);
+  const deckGeo = new THREE.BoxGeometry(2.4, 0.16, 2.4);
+  const railGeo = new THREE.BoxGeometry(2.4, 0.06, 0.06);
+  const postGeo = new THREE.CylinderGeometry(0.035, 0.035, 1.05, 5);
+  const camBodyGeo = new THREE.BoxGeometry(0.32, 0.32, 0.62);
+  const lensGeo = new THREE.CylinderGeometry(0.09, 0.11, 0.56, 8);
+  lensGeo.rotateX(Math.PI / 2);
+  const tripodGeo = new THREE.CylinderGeometry(0.045, 0.24, 1.32, 6);
+  const opLegGeo = new THREE.CylinderGeometry(0.08, 0.07, 0.78, 5);
+  const opTorsoGeo = new THREE.BoxGeometry(0.4, 0.52, 0.22);
+  const opHeadGeo = new THREE.SphereGeometry(0.125, 7, 6);
+  const tvRigs = [];
+  tvStations.forEach((t, idx) => {
+    const g = new THREE.Group();
+    g.position.set(t.x, t.ground, t.z);
+    // Open-frame 4-leg steel scaffold tower
+    for (const sx of [-0.95, 0.95]) for (const sz of [-0.95, 0.95]) {
+      const leg = new THREE.Mesh(legGeo, scaffMat);
+      leg.scale.set(1, t.h, 1);
+      leg.position.set(sx, t.h * 0.5, sz);
+      g.add(leg);
+      const rp = new THREE.Mesh(postGeo, scaffMat);
+      rp.position.set(sx * 1.15, t.h + 0.6, sz * 1.15);
+      g.add(rp);
+    }
+    // Mid-height scaffold braces + deck + safety handrail
+    const brace = new THREE.Mesh(new THREE.BoxGeometry(1.95, 0.07, 1.95), scaffMat);
+    brace.position.y = t.h * 0.5;
+    const deck = new THREE.Mesh(deckGeo, deckMat);
+    deck.position.y = t.h + 0.08;
+    deck.castShadow = true;
+    deck.receiveShadow = true;
+    g.add(brace, deck);
+    for (const s of [-1.12, 1.12]) {
+      const r1 = new THREE.Mesh(railGeo, scaffMat); r1.position.set(0, t.h + 1.1, s);
+      const r2 = new THREE.Mesh(railGeo, scaffMat); r2.rotation.y = Math.PI / 2; r2.position.set(s, t.h + 1.1, 0);
+      g.add(r1, r2);
+    }
+    // Panning camera + human operator pivot
+    const piv = new THREE.Group();
+    piv.position.set(0, t.h + 0.16, 0);
+    const tripod = new THREE.Mesh(tripodGeo, deckMat);
+    tripod.position.set(0, 0.66, 0.18);
+    const camHead = new THREE.Group();
+    camHead.position.set(0, 1.42, 0.18);
+    const camBody = new THREE.Mesh(camBodyGeo, camMat);
+    const lens = new THREE.Mesh(lensGeo, lensMat);
+    lens.position.set(0, 0, 0.52);
+    const tallyMat = new THREE.MeshBasicMaterial({ color: 0x3f0a0a });
+    const tally = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.06, 0.06), tallyMat);
+    tally.position.set(0, 0.2, 0.18);
+    camHead.add(camBody, lens, tally);
+    // Human camera operator behind the camera
+    const opL = new THREE.Mesh(opLegGeo, pantsMat); opL.position.set(-0.11, 0.39, -0.45);
+    const opR = new THREE.Mesh(opLegGeo, pantsMat); opR.position.set(0.11, 0.39, -0.45);
+    const opT = new THREE.Mesh(opTorsoGeo, vestMat); opT.position.set(0, 1.04, -0.45);
+    const opH = new THREE.Mesh(opHeadGeo, skinMat); opH.position.set(0, 1.44, -0.42);
+    const headset = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.08, 0.08), camMat);
+    headset.position.set(0, 1.45, -0.42);
+    piv.add(tripod, camHead, opL, opR, opT, opH, headset);
+    g.add(piv);
+    worldGroup.add(g);
+    tvRigs.push({ t, idx, piv, camHead, tallyMat });
+  });
+  if (tvRigs.length) {
+    animatedProps.push(() => {
+      const pc = state.player;
+      if (!pc || pc.wx == null) return;
+      for (let i = 0; i < tvRigs.length; i++) {
+        const r = tvRigs[i];
+        const dx = pc.wx - r.t.x, dz = pc.wz - r.t.z;
+        const d2 = dx * dx + dz * dz;
+        const active = state.camMode === 'tv' && state.tvIdx === r.idx;
+        r.camHead.visible = !active;
+        r.tallyMat.color.setHex(active ? 0xef4444 : 0x3f0a0a);
+        if (d2 < 320 * 320 || active) {
+          r.piv.rotation.y = Math.atan2(dx, dz);
+          const dist = Math.max(4, Math.sqrt(d2));
+          r.camHead.rotation.x = Math.atan2((r.t.y) - (pc.y || 0) - 0.5, dist);
+        }
+      }
+    });
+  }
 }
 
 function pickTvStation(p) {
