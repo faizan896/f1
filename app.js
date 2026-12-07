@@ -94,9 +94,10 @@ let sprayPoints, sprayPosArr, sprayVel = [], sprayCursor = 0;
 let camSmoothPos = new THREE.Vector3(0, 60, 100);
 let camSmoothLook = new THREE.Vector3(0, 0, 0);
 
-// WebAudio F1 V6 Engine Synthesizer
+// WebAudio F1 V6 Hybrid Engine, Turbo/ERS, Wheel-Gun, Wind & Crowd Synthesizer
 let audioCtx = null;
-let engOsc1 = null, engOsc2 = null, engFilter = null, engGain = null;
+let engOsc1 = null, engOsc2 = null, engOsc3 = null, engFilter = null, engGain = null, ersGain = null;
+let windFilter = null, windGain = null, crowdFilter = null, crowdGain = null, lastAudioGear = 1;
 
 function initAudio() {
   if (audioCtx) {
@@ -108,26 +109,40 @@ function initAudio() {
   audioCtx = new AC();
   engOsc1 = audioCtx.createOscillator();
   engOsc2 = audioCtx.createOscillator();
+  engOsc3 = audioCtx.createOscillator();
   engFilter = audioCtx.createBiquadFilter();
   engGain = audioCtx.createGain();
+  ersGain = audioCtx.createGain();
 
   engOsc1.type = 'sawtooth';
-  engOsc2.type = 'triangle';
+  engOsc2.type = 'sawtooth';
+  engOsc3.type = 'sine';
   engFilter.type = 'lowpass';
-  engFilter.frequency.value = 520;
-  engFilter.Q.value = 3.2;
+  engFilter.frequency.value = 560;
+  engFilter.Q.value = 3.6;
   engGain.gain.value = 0.0;
+  ersGain.gain.value = 0.0;
+
+  // Soft saturation for warm V6 exhaust grit
+  const shaper = audioCtx.createWaveShaper();
+  const curve = new Float32Array(256);
+  for (let i = 0; i < 256; i++) { const x = (i * 2) / 256 - 1; curve[i] = Math.tanh(x * 2.2); }
+  shaper.curve = curve;
 
   engOsc1.connect(engFilter);
   engOsc2.connect(engFilter);
-  engFilter.connect(engGain);
+  engFilter.connect(shaper);
+  shaper.connect(engGain);
   engGain.connect(audioCtx.destination);
+  engOsc3.connect(ersGain);
+  ersGain.connect(audioCtx.destination);
 
   engOsc1.start();
   engOsc2.start();
+  engOsc3.start();
 
-  // Tyre squeal: filtered noise, and a low kerb rumble
-  const len = audioCtx.sampleRate * 1.5;
+  // Shared white noise buffer for tyre squeal, high-speed wind rush, and grandstand crowd roar
+  const len = audioCtx.sampleRate * 2;
   const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
   const ch = buf.getChannelData(0);
   for (let i = 0; i < len; i++) ch[i] = Math.random() * 2 - 1;
@@ -137,7 +152,18 @@ function initAudio() {
   squealFilter.type = 'bandpass'; squealFilter.frequency.value = 1500; squealFilter.Q.value = 9;
   squealGain = audioCtx.createGain(); squealGain.gain.value = 0;
   noise.connect(squealFilter); squealFilter.connect(squealGain); squealGain.connect(audioCtx.destination);
+
+  windFilter = audioCtx.createBiquadFilter();
+  windFilter.type = 'bandpass'; windFilter.frequency.value = 380; windFilter.Q.value = 0.7;
+  windGain = audioCtx.createGain(); windGain.gain.value = 0;
+  noise.connect(windFilter); windFilter.connect(windGain); windGain.connect(audioCtx.destination);
+
+  crowdFilter = audioCtx.createBiquadFilter();
+  crowdFilter.type = 'bandpass'; crowdFilter.frequency.value = 680; crowdFilter.Q.value = 1.8;
+  crowdGain = audioCtx.createGain(); crowdGain.gain.value = 0;
+  noise.connect(crowdFilter); crowdFilter.connect(crowdGain); crowdGain.connect(audioCtx.destination);
   noise.start();
+
   rumbleOsc = audioCtx.createOscillator();
   rumbleOsc.type = 'square'; rumbleOsc.frequency.value = 38;
   const rf = audioCtx.createBiquadFilter(); rf.type = 'lowpass'; rf.frequency.value = 160;
@@ -146,6 +172,38 @@ function initAudio() {
   rumbleOsc.start();
 }
 let squealFilter = null, squealGain = null, rumbleOsc = null, rumbleGain = null;
+
+function playShiftPop(up = true) {
+  if (!state.audioOn || !audioCtx) return;
+  const t = audioCtx.currentTime;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = 'triangle';
+  o.frequency.setValueAtTime(up ? 140 : 190, t);
+  o.frequency.exponentialRampToValueAtTime(48, t + 0.055);
+  g.gain.setValueAtTime(up ? 0.06 : 0.08, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(t); o.stop(t + 0.065);
+}
+
+function playWheelGun() {
+  if (!state.audioOn || !audioCtx) return;
+  const t = audioCtx.currentTime;
+  // Twin pneumatic F1 wheel-gun zing burst (front + rear staggered by 70ms)
+  for (const off of [0, 0.075]) {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'sawtooth';
+    o.frequency.setValueAtTime(2200, t + off);
+    o.frequency.exponentialRampToValueAtTime(3600, t + off + 0.14);
+    o.frequency.exponentialRampToValueAtTime(1600, t + off + 0.28);
+    g.gain.setValueAtTime(0.001, t + off);
+    g.gain.linearRampToValueAtTime(0.055, t + off + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.001, t + off + 0.3);
+    const f = audioCtx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 2800; f.Q.value = 3;
+    o.connect(f); f.connect(g); g.connect(audioCtx.destination);
+    o.start(t + off); o.stop(t + off + 0.31);
+  }
+}
 
 function playBeep(freq = 440, dur = 0.14, vol = 0.12) {
   if (!state.audioOn || !audioCtx) return;
@@ -166,8 +224,15 @@ function updateEngineAudio(player) {
   const t = audioCtx.currentTime;
   if (!state.audioOn || state.phase === 'menu' || state.phase === 'finished') {
     engGain.gain.setTargetAtTime(0, t, 0.08);
+    if (ersGain) ersGain.gain.setTargetAtTime(0, t, 0.08);
+    if (windGain) windGain.gain.setTargetAtTime(0, t, 0.08);
+    if (crowdGain) crowdGain.gain.setTargetAtTime(0, t, 0.08);
     if (squealGain) { squealGain.gain.setTargetAtTime(0, t, 0.08); rumbleGain.gain.setTargetAtTime(0, t, 0.08); }
     return;
+  }
+  if (player.gear && player.gear !== lastAudioGear && state.phase === 'racing') {
+    playShiftPop(player.gear > lastAudioGear);
+    lastAudioGear = player.gear;
   }
   if (squealGain && player.phys) {
     const sq = Math.max(player.slide || 0, player.lockup ? 0.8 : 0, (player.wheelspin || 0) * 0.7) * Math.min(1, Math.abs(player.speed) / 15);
@@ -178,14 +243,28 @@ function updateEngineAudio(player) {
     rumbleGain.gain.setTargetAtTime(kerb * 0.07, t, 0.03);
   }
   const rpmNorm = Math.max(0, Math.min(1, (player.rpm - 4500) / 8500));
-  const baseFreq = 68 + rpmNorm * 195 + (player.drs ? 24 : 0);
-  engOsc1.frequency.setTargetAtTime(baseFreq, t, 0.03);
-  engOsc2.frequency.setTargetAtTime(baseFreq * 1.98, t, 0.03);
+  const baseFreq = 72 + rpmNorm * 215 + (player.drs ? 24 : 0);
+  engOsc1.frequency.setTargetAtTime(baseFreq, t, 0.025);
+  engOsc2.frequency.setTargetAtTime(baseFreq * 1.503, t, 0.025);
   const thr = player.phys ? player.phys.thr : (input.gas ? 1 : 0);
   const cut = player.phys && (player.phys.limiter || player.phys.shiftT > 0) ? 0.45 : 1;
-  engFilter.frequency.setTargetAtTime((340 + rpmNorm * 1450 + thr * 380) * cut, t, 0.02);
-  const targetVol = state.phase === 'countdown' ? 0.045 : (0.035 + rpmNorm * 0.06 + thr * 0.03) * cut;
-  engGain.gain.setTargetAtTime(targetVol, t, 0.05);
+  engFilter.frequency.setTargetAtTime((380 + rpmNorm * 1650 + thr * 420) * cut, t, 0.02);
+  const targetVol = state.phase === 'countdown' ? 0.045 : (0.035 + rpmNorm * 0.06 + thr * 0.032) * cut;
+  engGain.gain.setTargetAtTime(targetVol, t, 0.04);
+  if (engOsc3 && ersGain) {
+    engOsc3.frequency.setTargetAtTime(1350 + rpmNorm * 2300 + (player.drs ? 420 : 0), t, 0.04);
+    ersGain.gain.setTargetAtTime((thr * 0.008 + (input.boost ? 0.012 : 0)) * (0.3 + rpmNorm * 0.7), t, 0.05);
+  }
+  if (windGain && windFilter) {
+    const spNorm = Math.max(0, Math.min(1, (Math.abs(player.speed) - 35) / 55));
+    windFilter.frequency.setTargetAtTime(260 + spNorm * 720, t, 0.08);
+    windGain.gain.setTargetAtTime(spNorm * spNorm * 0.035, t, 0.08);
+  }
+  if (crowdGain) {
+    const nearStand = (player.u < 0.07 || player.u > 0.93) ? 1 : 0;
+    const crowdVol = nearStand && state.phase === 'racing' ? (0.016 + Math.min(1, Math.abs(player.speed) / 80) * 0.022) : 0;
+    crowdGain.gain.setTargetAtTime(crowdVol, t, 0.25);
+  }
 }
 
 /* ===================== 1. TRACK SPLINE (REAL LUSAIL DATA) ===================== */
@@ -1671,7 +1750,13 @@ function updatePitCrew(dt) {
 function pitEnter(c, s) {
   const t = teamOf(c);
   const nextComp = state.theme === 'storm' ? 'I' : (c.lap >= TOTAL_LAPS ? 'S' : (c.compound === 'S' ? 'M' : 'S'));
-  c.pit = { stage: 'lane', s, v: c.speed, s0: s, d0: PITL.side * (c.isPlayer ? (c.lat || 0) : c.laneOffset), t: 0, team: t, sb: t ? t.s : 0, dur: 2.4, oldCompound: c.compound, newCompound: nextComp };
+  const repair = (c.wingDmg || 0) > 0.15;
+  if (c.isPlayer && !state.autopilot && !state.limiter && c.speed > 26.4) {
+    state.penaltySec = (state.penaltySec || 0) + 5;
+    showBanner('+5s PENALTY · PIT SPEEDING', 2400);
+    sayRadio('5-second penalty for speeding in the pit lane. Hit L for the 80 km/h limiter next time.', { prio: 2, dur: 4.5 });
+  }
+  c.pit = { stage: 'lane', s, v: c.speed, s0: s, d0: PITL.side * (c.isPlayer ? (c.lat || 0) : c.laneOffset), t: 0, team: t, sb: t ? t.s : 0, dur: repair ? 4.4 : 2.4, repair, oldCompound: c.compound, newCompound: nextComp };
   c.jack = 0;
 }
 
@@ -1695,10 +1780,13 @@ function pitStep(c, dt) {
     pit.v = 0;
     pit.t += dt;
     c.jack = pit.t < 0.22 ? 0 : pit.t < 0.38 ? (pit.t - 0.22) / 0.16 * 0.11 : pit.t > pit.dur - 0.45 ? Math.max(0, (pit.dur - 0.24 - pit.t) / 0.21) * 0.11 : 0.11;
+    if (c.isPlayer && !pit.gun1 && pit.t > 0.42) { pit.gun1 = true; playWheelGun(); }
+    if (c.isPlayer && !pit.gun2 && pit.t > 1.38) { pit.gun2 = true; playWheelGun(); }
     if (!pit.fitted && pit.t > 1.3) {
       pit.fitted = true;
       c.compound = pit.newCompound || (state.theme === 'storm' ? 'I' : (c.lap >= TOTAL_LAPS ? 'S' : 'M'));
       c.tyre = 100;
+      if (pit.repair) c.wingDmg = 0;
       const e = carMeshes.get(c.id);
       if (e && e.ringMat) e.ringMat.color.set(COMPOUND_COLOR[c.compound] || '#22c55e');
     }
@@ -2268,6 +2356,7 @@ function buildTracksideLandmarks() {
         const m = marshalPosts[i];
         let mode = 'idle';
         if (finished) mode = i === 0 ? 'cheq' : 'green';
+        else if (state.vsc && state.vsc.active) mode = 'yellow';
         else if (startGreen) mode = 'green';
         else if (state.cars) {
           for (let k = 0; k < state.cars.length; k++) {
@@ -4285,7 +4374,7 @@ function taperGeo(len, wRear, wFront, hRear, hFront, liftRear = 0, liftFront = 0
 const TEAM_LIVERY = [
   ['mclaren', { base: '#f47600', low: '#16181d', accent: '#f8fafc', wing: '#f47600' }],
   ['ferrari', { base: '#d40f2c', low: '#a10b22', accent: '#f8fafc', wing: '#d40f2c' }],
-  ['red bull', { base: '#1b2a57', low: '#121b3a', accent: '#d9001b', tip: '#ffc906', wing: '#1b2a57' }],
+  ['red bull', { base: '#254087', low: '#162758', accent: '#e10600', tip: '#ffc906', wing: '#254087' }],
   ['mercedes', { base: '#c9ced3', low: '#16181d', lowCut: 0.48, accent: '#00d7b6', wing: '#16181d' }],
   ['aston', { base: '#0b5e47', low: '#073b2d', accent: '#cedc00', wing: '#0b5e47' }],
   ['alpine', { base: '#0a3d8f', low: '#0b1b3a', accent: '#ff66c4', tip: '#ff66c4', wing: '#0a3d8f' }],
@@ -4598,29 +4687,40 @@ function createF1CarMesh(car) {
   plate.renderOrder = 3;
   group.add(plate);
 
-  // Front wing: carbon main plane, two painted flaps rising to the rear, slim endplates (clears the front tyres)
+  // Front wing group (supports crash damage tilt/droop and pit-stop nose swap)
+  const frontWingGrp = new THREE.Group();
   const addWing = (geo, pos, rotX, isCarbon) => {
     const m = new THREE.Mesh(geo, toonNow ? (isCarbon ? carbonMatToon : bodyMatToon) : (isCarbon ? carbonMatNight : bodyMatNight));
     m.position.set(pos[0], pos[1], pos[2]);
     m.rotation.x = rotX;
     m.castShadow = true;
     (isCarbon ? carbonParts : bodyParts).push(m);
-    group.add(m);
+    frontWingGrp.add(m);
     return m;
   };
   addWing(airfoilGeo(1.9, 0.36, 0.09, 0.04), [0, 0.165, 2.68], 0.06, true);
   addWing(airfoilGeo(1.86, 0.22, 0.1, 0.06), [0, 0.225, 2.52], 0.38, false);
   addWing(airfoilGeo(1.8, 0.17, 0.1, 0.06), [0, 0.29, 2.42], 0.62, false);
-  for (const sx of [-1, 1]) addWing(new THREE.BoxGeometry(0.025, 0.26, 0.5), [sx * 0.955, 0.25, 2.56], 0, true);
+  // Sculpted curved 2026 front-wing endplates
+  const fwEp = new THREE.Shape();
+  fwEp.moveTo(-0.26, 0); fwEp.lineTo(0.24, 0); fwEp.quadraticCurveTo(0.28, 0.12, 0.14, 0.26);
+  fwEp.lineTo(-0.24, 0.22); fwEp.closePath();
+  const fwEpGeo = new THREE.ExtrudeGeometry(fwEp, { depth: 0.024, bevelEnabled: false }).rotateY(Math.PI / 2);
+  fwEpGeo.translate(-0.012, -0.12, 0);
+  for (const sx of [-1, 1]) addWing(fwEpGeo, [sx * 0.955, 0.24, 2.56], 0, true);
+  group.add(frontWingGrp);
 
-  // Cockpit opening, helmet, halo & T-cam
-  const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 10), new THREE.MeshToonMaterial({ color: car.isPlayer ? 0xfef08a : 0xf8fafc, gradientMap: toonGradientMap }));
-  helmet.position.set(0, 0.92, 0.12);
-  body.add(helmet);
-  const visor = addFixed(new THREE.BoxGeometry(0.34, 0.08, 0.04), blackMat, [0, 0.94, 0.32]);
+  // Cockpit opening, turning glossy helmet, halo & T-cam
+  const helmetGrp = new THREE.Group();
+  helmetGrp.position.set(0, 0.92, 0.12);
+  const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 10), new THREE.MeshStandardMaterial({ color: car.isPlayer ? 0xfef08a : 0xf8fafc, roughness: 0.2, metalness: 0.3 }));
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.08, 0.06), new THREE.MeshStandardMaterial({ color: 0x05070c, roughness: 0.12, metalness: 0.85 }));
+  visor.position.set(0, 0.02, 0.19);
+  helmetGrp.add(helmet, visor);
+  body.add(helmetGrp);
   const haloHoop = addPart(new THREE.TorusGeometry(0.32, 0.045, 6, 16, Math.PI), [0, 0.94, 0.3], [Math.PI / 2 - 0.22, 0, 0], true, 1.15, false);
   const haloPillar = addPart(new THREE.BoxGeometry(0.06, 0.24, 0.06), [0, 0.87, 0.6], [-0.35, 0, 0], true, 0, false);
-  const cockpitHide = [helmet, visor, haloHoop, haloPillar];
+  const cockpitHide = [helmetGrp, haloHoop, haloPillar];
   addPart(new THREE.BoxGeometry(0.4, 0.06, 0.12), [0, 1.27, -0.3], null, true, 0, false);
 
   // Mirrors on stalks
@@ -4629,10 +4729,16 @@ function createF1CarMesh(car) {
     cockpitHide.push(addPart(new THREE.BoxGeometry(0.18, 0.03, 0.03), [sx * 0.38, 0.84, 0.78], null, true, 0, false));
   }
 
-  // Rear wing: endplates, main plane, DRS flap, swan-neck pylon & beam wing
-  for (const sx of [-1, 1]) addPart(new THREE.BoxGeometry(0.035, 0.85, 0.66), [sx * 0.77, 0.82, -2.12], null, true, 0);
+  // Rear wing: sculpted swept 2026 endplates, main plane, DRS flap + actuator pod, swan-neck pylon & beam wing
+  const rwEp = new THREE.Shape();
+  rwEp.moveTo(-0.34, -0.38); rwEp.lineTo(0.16, -0.38); rwEp.quadraticCurveTo(0.34, -0.1, 0.32, 0.42);
+  rwEp.lineTo(-0.24, 0.44); rwEp.quadraticCurveTo(-0.36, 0.2, -0.34, -0.38);
+  const rwEpGeo = new THREE.ExtrudeGeometry(rwEp, { depth: 0.032, bevelEnabled: false }).rotateY(Math.PI / 2);
+  rwEpGeo.translate(-0.016, 0, 0);
+  for (const sx of [-1, 1]) addPart(rwEpGeo, [sx * 0.77, 0.84, -2.1], null, true, 0);
   addPart(airfoilGeo(1.5, 0.4, 0.11, 0.06), [0, 0.98, -2.02], [0.2, 0, 0], false, 0);
   addPart(new THREE.BoxGeometry(0.06, 0.55, 0.12), [0, 0.72, -2.0], null, true, 0);
+  addPart(new THREE.BoxGeometry(0.08, 0.18, 0.26), [0, 1.18, -2.02], null, true, 0); // DRS actuator pod
   addPart(new THREE.BoxGeometry(1.2, 0.05, 0.22), [0, 0.52, -2.2], null, true, 0);
   const drsMat = new THREE.MeshStandardMaterial({ color: teamCol, emissive: new THREE.Color(0x000000), roughness: 0.35 });
   // DRS flap pivots at its leading edge; inner mesh is the airfoil hanging back from the pivot
@@ -4669,10 +4775,15 @@ function createF1CarMesh(car) {
     group.add(m);
   };
   for (const sx of [-1, 1]) {
-    addArm(sx * 0.22, 0.52, 1.72, sx * 0.68, 0.5, 1.92);
-    addArm(sx * 0.22, 0.32, 2.0, sx * 0.68, 0.26, 1.92);
-    addArm(sx * 0.26, 0.5, -1.45, sx * 0.62, 0.5, -1.68);
-    addArm(sx * 0.26, 0.3, -1.9, sx * 0.62, 0.26, -1.68);
+    // Front double-wishbone + pushrod
+    addArm(sx * 0.22, 0.52, 1.66, sx * 0.68, 0.5, 1.92);
+    addArm(sx * 0.18, 0.52, 2.1, sx * 0.68, 0.5, 1.92);
+    addArm(sx * 0.22, 0.3, 1.98, sx * 0.68, 0.26, 1.92);
+    addArm(sx * 0.2, 0.55, 1.82, sx * 0.66, 0.28, 1.92); // pushrod
+    // Rear double-wishbone + pullrod
+    addArm(sx * 0.26, 0.5, -1.42, sx * 0.62, 0.5, -1.68);
+    addArm(sx * 0.22, 0.5, -1.86, sx * 0.62, 0.5, -1.68);
+    addArm(sx * 0.26, 0.28, -1.9, sx * 0.62, 0.26, -1.68);
   }
 
   // Tyres with rims, compound sidewall rings & glowing brake discs
@@ -4720,7 +4831,7 @@ function createF1CarMesh(car) {
   carMeshes.set(car.id, {
     group, bodyParts, carbonParts, bodyMatNight, bodyMatToon, carbonMatNight, carbonMatToon,
     drsFlap, drsMat, brakeMat, wheels, frontPivots, discMat, exhaustMat, brakeHeat: 0, cockpitHide, ringMat,
-    liveryParts, liveryMatToon, liveryMatNight
+    liveryParts, liveryMatToon, liveryMatNight, frontWingGrp, helmetGrp
   });
 }
 
@@ -5036,9 +5147,11 @@ function setupRaceGrid() {
 
   state.cars = [];
   let aiIdx = 0;
-  for (let slot = 0; slot < 22; slot++) {
+  const playerSlot = state.quali ? 0 : Math.max(0, Math.min(21, state.gridSlot ?? 11));
+  const totalCars = state.quali ? 1 : 22;
+  for (let slot = 0; slot < totalCars; slot++) {
     const g = gridSlots[slot];
-    if (slot === 11) {
+    if (slot === playerSlot) {
       const player = {
         id: 'PLAYER',
         isPlayer: true,
@@ -5242,6 +5355,10 @@ function resetRaceEngineer() {
   state.passedBy = [];
   state.strategy = 'balanced';
   state.pit = null;
+  state.vsc = null;
+  state.vscDone = false;
+  state.limiter = false;
+  state.penaltySec = 0;
   state.fastestLap = null;
   state.aiBestLap = null;
   state.pendingPass = [];
@@ -5713,8 +5830,9 @@ function stepCarPhysics(p, dt, c) {
     if (au > 2.5) {
       const af = Math.atan2(v + CAR.a * r, au) - delta * dir;
       const ar = Math.atan2(v - CAR.b * r, au);
-      // Slightly softer front tyre gives a stable, gently understeering balance
-      Fyf = -pacejka(af, DyF * c.aeroLat, 0.82);
+      // Slightly softer front tyre gives a stable, gently understeering balance (front-wing damage adds understeer)
+      const fwMul = 1 - ((state.player && state.player.wingDmg) || 0) * 0.3;
+      Fyf = -pacejka(af, DyF * c.aeroLat * fwMul, 0.82);
       Fyr = -pacejka(ar, DyR * c.aeroLat);
       st.fyf = Fyf; st.fyr = Fyr;
       st.fsat = Math.abs(af) / (CAR.alphaPeak / 0.82);
@@ -5990,10 +6108,49 @@ function stepGame(dt) {
     if (Math.abs(dh) < 1.2) player.heading += dh * (hitAng < 0.5 ? 0.6 : 0.3);
     state.cameraShake = 0.28;
     emitSparks(player.wx, player.wz, 6);
+    if (player.speed > 26 && hitAng > 0.14) {
+      const prevDmg = player.wingDmg || 0;
+      player.wingDmg = Math.min(1, prevDmg + Math.min(0.45, (player.speed - 22) * 0.012));
+      emitSparks(player.wx + Math.sin(player.heading) * 2.4, player.wz + Math.cos(player.heading) * 2.4, 10);
+      if (prevDmg < 0.2 && player.wingDmg >= 0.2 && !state.autopilot) {
+        sayRadio('Front wing damage! Box this lap for a new nose.', { prio: 2, dur: 4.5, cooldown: 20 });
+      }
+    }
   }
 
   if (onKerb && player.speed > 30) {
     state.cameraShake = Math.max(state.cameraShake, 0.12);
+  }
+  // Manual 80 km/h pit speed limiter cap on track
+  if (state.limiter && !inPitLane && player.speed > PIT_SPEED) {
+    player.speed = Math.max(PIT_SPEED, player.speed - 28 * dt);
+    if (player.phys) player.phys.u = Math.min(player.phys.u, player.speed);
+  }
+  // Virtual Safety Car (VSC) deployment on Lap 2 for race strategy + delta discipline
+  if (!state.quali && !state.vscDone && !state.autopilot && !CINE.on && player.lap === 2 && player.u > 0.28 && player.u < 0.45) {
+    state.vscDone = true;
+    state.vsc = { active: true, timer: 14, limit: 48.6, overT: 0, warned: false };
+    showBanner('VIRTUAL SAFETY CAR · STAY UNDER 175 KM/H', 3600);
+    sayRadio('Virtual Safety Car deployed! Stay under 175 km/h — cheap pit window is open if you want fresh tyres.', { prio: 2, dur: 5 });
+    playBeep(740, 0.14, 0.14);
+  }
+  if (state.vsc && state.vsc.active) {
+    state.vsc.timer -= dt;
+    if (!inPitLane && player.speed > 51.4) {
+      state.vsc.overT += dt;
+      if (state.vsc.overT > 1.8 && !state.vsc.warned) {
+        state.vsc.warned = true;
+        state.penaltySec = (state.penaltySec || 0) + 5;
+        showBanner('+5s PENALTY · VSC SPEEDING', 2200);
+        sayRadio('5-second penalty for exceeding the VSC delta! Slow down below 175 km/h.', { prio: 2, dur: 4 });
+      }
+    } else state.vsc.overT = Math.max(0, state.vsc.overT - dt);
+    if (state.vsc.timer <= 0) {
+      state.vsc.active = false;
+      showBanner('VSC ENDING — GREEN FLAG!', 2000);
+      sayRadio('Green flag! VSC ending, push now!', { prio: 2, dur: 3 });
+      playBeep(920, 0.14, 0.14);
+    }
   }
 
   // Track lap crossing for player
@@ -6010,7 +6167,9 @@ function stepGame(dt) {
         }
         state.lapStartTime = state.raceTime;
         player.lap++;
-        if (player.lap > TOTAL_LAPS) {
+        if (state.quali) {
+          finishQualifying(lapTime);
+        } else if (player.lap > TOTAL_LAPS) {
           finishRace();
         } else {
           onPlayerLap(lapTime, player.lap);
@@ -6042,7 +6201,8 @@ function stepGame(dt) {
       ai.drs = false;
     } else {
       const pt = sampleTrack(ai.u);
-      const desiredSpeed = updateAiBehaviour(ai, player, dt, profileSpeed(ai.u + 4 / state.trackLen) * ai.targetPace * (state.theme === 'storm' ? 0.86 : 1));
+      const vscLim = state.vsc && state.vsc.active ? state.vsc.limit : 1e9;
+      const desiredSpeed = Math.min(vscLim, updateAiBehaviour(ai, player, dt, profileSpeed(ai.u + 4 / state.trackLen) * ai.targetPace * (state.theme === 'storm' ? 0.86 : 1)));
       if (desiredSpeed > ai.speed) ai.speed += Math.min(desiredSpeed - ai.speed, 13 * Math.max(0.1, 1 - (ai.speed / 92) ** 2) * dt);
       else ai.speed = Math.max(desiredSpeed, ai.speed - 46 * dt);
       ai.brake = desiredSpeed < ai.speed - 1.5 ? 1 : 0;
@@ -6219,6 +6379,18 @@ function syncAllMeshes(dt) {
     const heatIn = braking && c.speed > 40 ? dt * 2.4 : 0;
     entry.brakeHeat = Math.min(1, Math.max(0, entry.brakeHeat + heatIn - dt * 0.7));
     entry.discMat.color.setRGB(0.1 + entry.brakeHeat * 0.9, 0.04 + entry.brakeHeat * 0.32, 0.02);
+
+    // Turning driver helmet & front-wing crash damage droop
+    if (entry.helmetGrp) {
+      const steerAng = c.isPlayer ? (input.steerVal || 0) : (c.steerVis || 0);
+      entry.helmetGrp.rotation.y = THREE.MathUtils.lerp(entry.helmetGrp.rotation.y, -steerAng * 0.55, Math.min(1, dt * 10));
+    }
+    if (entry.frontWingGrp) {
+      const dmg = c.wingDmg || 0;
+      entry.frontWingGrp.rotation.z = dmg * 0.22;
+      entry.frontWingGrp.position.y = -dmg * 0.07;
+      entry.frontWingGrp.rotation.y = dmg * 0.08;
+    }
 
     // Exhaust glow on throttle (strongest at night)
     const onGas = c.isPlayer ? input.gas : !braking;
@@ -6764,7 +6936,8 @@ function renderMenuCareer() {
   }).join('');
   $('ghostList').innerHTML = Object.keys(CIRCUITS).map((slug) => {
     const g = loadGhost(slug);
-    return `<div class="ghost-item">${CIRCUITS[slug].name}<span>${g ? formatTime(g.t) : '--:--.---'}</span></div>`;
+    const share = g ? ` <button class="mode-opt ghost-share" data-share="${slug}" style="padding:2px 6px;font-size:10px;margin-left:4px">SHARE</button>` : '';
+    return `<div class="ghost-item">${CIRCUITS[slug].name}<span>${g ? formatTime(g.t) : '--:--.---'}${share}</span></div>`;
   }).join('');
   $('btnGhostToggle').textContent = career.ghost ? 'GHOST ON' : 'GHOST OFF';
   $('btnGhostToggle').classList.toggle('active', career.ghost);
@@ -6833,7 +7006,34 @@ function settleRace() {
 /* Ghost laps: record the player every 0.1 s, keep the best lap per circuit, replay it as a translucent car */
 const GHOST_DT = 0.1;
 const ghost = { rec: [], nextT: 0, best: null, mesh: null, circuit: null };
+function encodeGhostUrl(slug) {
+  const g = loadGhost(slug);
+  if (!g || !g.s || !g.s.length) return null;
+  const step = Math.max(1, Math.floor(g.s.length / 40));
+  const pts = [];
+  for (let i = 0; i < g.s.length; i += step) {
+    const r = g.s[i];
+    pts.push([+r[0].toFixed(2), +r[1].toFixed(4), +r[2].toFixed(1), +r[3].toFixed(1), +r[4].toFixed(2)]);
+  }
+  const b64 = btoa(JSON.stringify({ c: slug, t: +g.t.toFixed(3), s: pts })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const u = new URL(location.href);
+  u.searchParams.set('circuit', slug);
+  u.searchParams.set('ghost', b64);
+  return u.toString();
+}
+function loadSharedGhostFromUrl() {
+  try {
+    const raw = new URLSearchParams(location.search).get('ghost');
+    if (!raw) return null;
+    const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
+    const obj = JSON.parse(atob(b64));
+    if (obj && obj.c && obj.t && Array.isArray(obj.s) && obj.s.length > 2) return obj;
+  } catch (e) {}
+  return null;
+}
+const SHARED_GHOST = loadSharedGhostFromUrl();
 function loadGhost(slug) {
+  if (SHARED_GHOST && SHARED_GHOST.c === slug) return SHARED_GHOST;
   try { return JSON.parse(localStorage.getItem('apexGhost_' + slug) || 'null'); } catch (e) { return null; }
 }
 function ghostReset() {
@@ -6916,11 +7116,26 @@ function ghostUpdate() {
   el.className = 'delta-val ' + (d < 0 ? 'ahead' : 'behind');
 }
 
+function finishQualifying(lapTime) {
+  state.phase = 'finished';
+  const poleMap = { monaco: 71.0, monza: 79.0, lusail: 82.0, suzuka: 87.5 };
+  const pole = poleMap[state.circuit] || 82.0;
+  const diff = lapTime - pole;
+  const rank = Math.max(1, Math.min(22, Math.round(1 + Math.max(0, diff) * 1.45)));
+  state.gridSlot = rank - 1;
+  state.quali = false;
+  showBanner(`QUALIFIED P${rank} · ${formatTime(lapTime)}`, 2800);
+  sayRadio(`P${rank} on the grid with a ${formatTime(lapTime)}! Getting ready for the Grand Prix start.`, { prio: 2, dur: 4 });
+  playBeep(880, 0.16, 0.14);
+  setTimeout(() => { if (state.phase === 'finished') startCountdown(false); }, 2400);
+}
+
 function finishRace() {
   state.phase = 'finished';
   renderHud();
+  const pen = state.penaltySec || 0;
   $('finPos').textContent = `P${state.player.pos}`;
-  $('finTotal').textContent = formatTime(state.raceTime);
+  $('finTotal').textContent = formatTime(state.raceTime + pen) + (pen ? ` (+${pen}s)` : '');
   $('finBest').textContent = state.bestLap ? formatTime(state.bestLap) : formatTime(state.raceTime / TOTAL_LAPS);
   $('finTop').textContent = `${state.topSpeed} KM/H`;
   buildFinishBanter();
@@ -7087,6 +7302,11 @@ function bindEvents() {
     if (e.code === 'KeyE' && !e.repeat) { if (assists.autoGear) setAssist('autoGear', false, true); shiftGear(1); }
     if (e.code === 'KeyQ' && !e.repeat) { if (assists.autoGear) setAssist('autoGear', false, true); shiftGear(-1); }
     if (e.code === 'KeyG' && !e.repeat) setAssist('autoGear', !assists.autoGear, true);
+    if (e.code === 'KeyL' && !e.repeat && state.phase === 'racing') {
+      state.limiter = !state.limiter;
+      showBanner(state.limiter ? 'PIT LIMITER ON · 80 KM/H' : 'PIT LIMITER OFF', 1100);
+      playBeep(state.limiter ? 440 : 620, 0.08, 0.1);
+    }
     if (e.code === 'Digit1' || e.code === 'Numpad1') resolveChoice(1);
     if (e.code === 'Digit2' || e.code === 'Numpad2') resolveChoice(2);
     if (e.code === 'KeyB') state.lookBack = true;
@@ -7202,8 +7422,9 @@ function bindEvents() {
     btn.classList.add('active');
     applyTheme(btn.dataset.theme);
   });
-  $('btnStartRace').addEventListener('click', () => startCountdown(false));
-  $('btnPlayAgain').addEventListener('click', () => startCountdown(false));
+  $('btnStartRace').addEventListener('click', () => { state.quali = false; startCountdown(false); });
+  $('btnStartQuali')?.addEventListener('click', () => { state.quali = true; startCountdown(false); });
+  $('btnPlayAgain').addEventListener('click', () => { state.quali = false; startCountdown(false); });
   $('btnStartSeason').addEventListener('click', startSeasonRound);
   $('btnNextRound').addEventListener('click', () => {
     if (career.season && career.season.round < SEASON_ROUNDS.length) startSeasonRound();
@@ -7218,6 +7439,14 @@ function bindEvents() {
   $('garageGrid').addEventListener('click', (e) => {
     const b = e.target.closest('.upg-btn');
     if (b) buyUpgrade(b.dataset.upg);
+  });
+  $('ghostList')?.addEventListener('click', (e) => {
+    const b = e.target.closest('.ghost-share');
+    if (!b) return;
+    const url = encodeGhostUrl(b.dataset.share);
+    if (url && navigator.clipboard) {
+      navigator.clipboard.writeText(url).then(() => showBanner('GHOST CHALLENGE LINK COPIED!', 2000)).catch(() => showBanner('LINK READY IN ADDRESS BAR', 2000));
+    }
   });
   $('btnGhostToggle').addEventListener('click', () => {
     career.ghost = !career.ghost;
@@ -7591,8 +7820,13 @@ async function boot() {
     }
     for (let i = 0; i < (Number.isNaN(startU) ? 120 : 30); i++) stepGame(0.04);
   }
-  if (params.get('debug') === '1') window.__dbg = { setCam: (c) => { dbgCam = c; }, scene, state, camera, THREE, input, step: stepGame, profileSpeed, sampleTrack, assists, career, ghost, PITL: () => PITL, pitWorld, setCamMode, carMeshes, startSeasonRound, buyUpgrade, renderMenuCareer };
-
+  if (params.get('debug') === '1') window.__dbg = { setCam: (c) => { dbgCam = c; }, scene, renderer, state, camera, THREE, input, step: stepGame, profileSpeed, sampleTrack, assists, career, ghost, PITL: () => PITL, pitWorld, setCamMode, carMeshes, startSeasonRound, buyUpgrade, renderMenuCareer, encodeGhostUrl, finishQualifying, pitEnter };
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+  if (SHARED_GHOST) {
+    setTimeout(() => showBanner(`CHALLENGE GHOST · BEAT ${formatTime(SHARED_GHOST.t)}`, 3200), 800);
+  }
   if (params.get('cine') === '1') window.__cine = { setup: cineSetup, frame: cineFrame, shots: CINE_SHOTS.length, stop: () => { CINE.on = false; document.body.classList.remove('cine'); }, dbg: { scene, get camera() { return camera; }, THREE } };
   renderMenuCareer();
   requestAnimationFrame(loop);
