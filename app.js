@@ -7452,7 +7452,7 @@ const cineByPos = (p) => state.cars.find((c) => c.pos === p) || state.player;
 
 // Each shot: circuit, theme, pre-roll seconds, length, game speed, camera(lt, k) -> {pos, look, fov}
 const CINE_SHOTS = [
-  { circuit: 'monaco', theme: 'sunset', pre: 9, len: 4.6, title: 'APEX GP', sub: 'an open-source F1 game in your browser',
+  { circuit: 'monaco', theme: 'sunset', pre: 9, len: 4.6, title: 'APEX F1', sub: 'an open-source F1 game in your browser',
     cam(lt, k) { const c = carPose(cineLeader()); const a = 2.2 + k * 0.7; const r = lerp(230, 70, ease(k));
       return { pos: [c.x + Math.cos(a) * r, lerp(140, 34, ease(k)), c.z + Math.sin(a) * r], look: [c.x, c.y + 2, c.z], fov: 38 }; } },
   { circuit: 'monaco', theme: 'sunset', pre: 14, len: 3.4, tag: 'MONACO · GOLDEN HOUR',
@@ -7467,10 +7467,10 @@ const CINE_SHOTS = [
   { circuit: 'lusail', theme: 'night', pre: 10, len: 4.2, tag: 'LUSAIL · UNDER THE LIGHTS',
     cam(lt, k) { const c = PITL.ok ? pitWorld(lerp(-60, 40, k), PITL.garD) : { x: 0, y: 0, z: 0 }; const o = PITL.ok ? pitWorld(lerp(-110, -10, k), PITL.hw - 30) : c;
       return { pos: [o.x, lerp(42, 22, ease(k)), o.z], look: [c.x, 4, c.z], fov: 48 }; } },
-  { circuit: 'lusail', theme: 'night', pit: true, len: 4.4, speed: 0.6, tag: 'REAL PIT LANE · 11 TEAM GARAGES · LIVE TYRE CHANGES',
-    cam(lt, k) { const c = carPose(state.player); const a = lerp(-0.35, 1.1, ease(k)) * -PITL.side, r = lerp(9, 6.2, k);
+  { circuit: 'monaco', theme: 'day', pit: true, len: 4.4, speed: 0.6, tag: '16-PERSON PIT CREW · 2.4S LIVE TYRE CHANGE',
+    cam(lt, k) { const c = carPose(state.player); const a = lerp(-0.45, 0.95, ease(k)) * -PITL.side, r = lerp(7.4, 5.4, k);
       const ox = c.rx * Math.cos(a) * r * -PITL.side + c.fx * Math.sin(a) * r, oz = c.rz * Math.cos(a) * r * -PITL.side + c.fz * Math.sin(a) * r;
-      return { pos: [c.x + ox, c.y + lerp(2.8, 1.5, k), c.z + oz], look: [c.x, c.y + 0.5, c.z], fov: 50 }; } },
+      return { pos: [c.x + ox, c.y + lerp(2.6, 1.8, k), c.z + oz], look: [c.x, c.y + 0.85, c.z], fov: 48 }; } },
   { circuit: 'suzuka', theme: 'sunset', pre: 8, len: 3.6, tag: 'SUZUKA · SUNSET',
     cam(lt, k) { const c = carPose(cineByPos(3)); const side = lerp(-9, 9, ease(k)), back = lerp(4, -2, k);
       return { pos: [c.x + c.rx * side - c.fx * back, c.y + lerp(1.4, 2.4, k), c.z + c.rz * side - c.fz * back], look: [c.x + c.fx * 4, c.y + 0.5, c.z + c.fz * 4], fov: 44 }; } },
@@ -7487,16 +7487,18 @@ function cineOverlay() {
   if (!o) {
     o = document.createElement('div');
     o.id = 'cineOverlay';
-    o.innerHTML = '<div class="cine-bar top"></div><div class="cine-bar bot"></div><div class="cine-title"><h1></h1><p></p></div><div class="cine-tag"></div><div class="cine-end"><h1>APEX GP</h1><p>4 real circuits · 1:1 scale · 22 cars · pit stops</p><span>open source · plays in your browser</span></div>';
+    o.innerHTML = '<div class="cine-bar top"></div><div class="cine-bar bot"></div><div class="cine-title"><h1></h1><p></p></div><div class="cine-tag"></div><div class="cine-end"><h1>APEX F1</h1><p>4 real circuits · 1:1 scale · 22 cars · live pit stops</p><span>apex-f1-xi.vercel.app · open source</span></div>';
     document.body.appendChild(o);
   }
   return o;
 }
 
-async function cineSetup(i) {
+async function cineSetup(i, fps = 30) {
+  CINE.fps = fps;
   const sh = CINE_SHOTS[i];
   CINE.on = true;
   document.body.classList.add('cine');
+  if (sh.pit) state.playerTeam = { code: 'FER', color: '#E80020', name: 'Ferrari' };
   if (state.circuit !== sh.circuit) await loadCircuit(sh.circuit);
   applyTheme(sh.theme);
   setupRaceGrid();
@@ -7529,7 +7531,7 @@ async function cineSetup(i) {
   return { frames: Math.round(sh.len * CINE.fps), circuit: state.circuit };
 }
 
-function cineFrame() {
+function cineFrame(skipRender = false) {
   const sh = CINE.shot, dt = 1 / CINE.fps;
   const gdt = dt * (sh.speed || 1);
   stepGame(gdt);
@@ -7549,7 +7551,7 @@ function cineFrame() {
   const tSec = (CINE.clock = (CINE.clock || 0) + gdt);
   for (const fn of animatedProps) fn(tSec, gdt);
   updateDynamicLighting(gdt);
-  renderWithHaze(tSec);
+  if (!skipRender) renderWithHaze(tSec);
   // Overlay fades
   const o = cineOverlay();
   const fadeIn = Math.min(1, CINE.lt / 0.5), fadeOut = Math.min(1, (sh.len - CINE.lt) / 0.4);
