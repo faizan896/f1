@@ -1219,7 +1219,7 @@ function buildPitComplex() {
     wallItems.push({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2, rot: Math.atan2(b.x - a.x, b.z - a.z), len: Math.hypot(b.x - a.x, b.z - a.z) + 0.05, tnx: a.p.nx, tnz: a.p.nz });
   }
   addInstanced(new THREE.BoxGeometry(0.8, 1.1, 1), wallMat, wallItems, (d, t) => { d.position.set(t.x, t.y + 0.55, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(1, 1, t.len); });
-  addInstanced(new THREE.BoxGeometry(0.82, 0.12, 1), new THREE.MeshBasicMaterial({ color: 0xe10600 }), wallItems, (d, t) => { d.position.set(t.x, t.y + 1.12, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(1, 1, t.len); }, false);
+  addInstanced(new THREE.BoxGeometry(0.82, 0.12, 1), new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45, metalness: 0.1 }), wallItems, (d, t) => { d.position.set(t.x, t.y + 1.12, t.z); d.rotation.set(0, t.rot, 0); d.scale.set(1, 1, t.len); }, false);
   // fence leans over the race track, which lies on the -side of the pit wall
   const towardTrack = (t) => Math.cos(t.rot) * -P.side * t.tnx - Math.sin(t.rot) * -P.side * t.tnz;
   buildCatchFence(wallItems.map((t) => ({ ...t, y: t.y + 1.18, rot: t.rot + (towardTrack(t) < 0 ? Math.PI : 0) })));
@@ -1265,6 +1265,39 @@ function buildPitComplex() {
       ty.castShadow = true;
       g.add(ty);
     }
+    // Painted yellow pit-box stop marks on the working lane + overhead air-hose gantry & release light
+    const boxX = -(P.garD - P.boxD);
+    const markMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.6, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+    const mark = (w, dd, x, z) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, dd), markMat); m.rotation.x = -Math.PI / 2; m.position.set(-x * side, 0.055, z); g.add(m); };
+    mark(0.14, 6.2, boxX - 1.55, 0);
+    mark(0.14, 6.2, boxX + 1.55, 0);
+    mark(2.8, 0.16, boxX, 1.92);       // front-tyre stop line
+    mark(0.85, 0.14, boxX, 2.95);      // front-wing target bar
+    mark(0.14, 0.65, boxX, 2.65);      // centre-line stem
+    // Overhead F1 gantry boom extending from the garage over the pit box
+    const gantryMat = new THREE.MeshStandardMaterial({ color: 0x1e2430, roughness: 0.4, metalness: 0.55 });
+    const hoseMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.75 });
+    box(0.22, 4.7, 0.22, gantryMat, 0.25, 2.35, -2.2);
+    box(0.22, 4.7, 0.22, gantryMat, 0.25, 2.35, 2.2);
+    box(Math.abs(boxX) + 1.9, 0.18, 0.22, gantryMat, boxX * 0.5 - 0.65, 4.65, 1.92);
+    box(Math.abs(boxX) + 1.9, 0.18, 0.22, gantryMat, boxX * 0.5 - 0.65, 4.65, -1.68);
+    box(0.16, 0.16, 4.2, gantryMat, boxX, 4.65, 0.12);
+    // Four hanging compressed-air wheel-gun hoses
+    for (const [hx, hz] of [[boxX - 1.25, 1.92], [boxX + 1.25, 1.92], [boxX - 1.25, -1.68], [boxX + 1.25, -1.68]]) {
+      const hose = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 2.3, 6), hoseMat);
+      hose.position.set(-hx * side, 3.5, hz);
+      g.add(hose);
+    }
+    // Overhead release traffic-light housing hanging in front of the driver
+    box(0.55, 0.28, 0.18, gantryMat, boxX, 3.05, 2.75);
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 1.5, 6), gantryMat);
+    stem.position.set(-boxX * side, 3.85, 2.75);
+    g.add(stem);
+    const relMat = new THREE.MeshStandardMaterial({ color: 0x111827, emissive: 0x000000, emissiveIntensity: 0, roughness: 0.25 });
+    const relLens = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.16, 0.2), relMat);
+    relLens.position.set(-boxX * side, 3.05, 2.75);
+    g.add(relLens);
+    t.releaseMat = relMat;
     worldGroup.add(g);
 
     // Team stand on the pit wall facing the garage: desk, monitors and a roof
@@ -1308,40 +1341,102 @@ function buildPitComplex() {
   buildPitCrew();
 }
 
-/* --- pit crew: instanced people per team, animated during stops --- */
-const CREW_N = 12;
-// Car-local stations (x right, z forward): jacks, four wheel guns, four tyre carriers, front wing, release
+/* --- pit crew: 16 articulated human crew per team, choreographed tyre change --- */
+const CREW_N = 16;
+// Car-local stations (x right, z forward):
+// 0-1: front & rear jacks; 2-5: 4 wheel gunners (FL,FR,RL,RR);
+// 6-9: 4 tyre-off crew; 10-13: 4 tyre-on crew; 14-15: 2 sidepod stabilisers
 const CREW_STATIONS = [
-  [0, 3.75], [0, -3.35],
-  [-1.4, 1.92], [1.4, 1.92], [-1.45, -1.68], [1.45, -1.68],
-  [-2.25, 2.6], [2.25, 2.6], [-2.3, -2.4], [2.3, -2.4],
-  [-1.15, 3.05], [-3.4, 0.6]
+  [0, 3.65], [0, -3.25],
+  [-1.52, 1.92], [1.52, 1.92], [-1.54, -1.68], [1.54, -1.68],
+  [-1.85, 1.15], [1.85, 1.15], [-1.88, -2.35], [1.88, -2.35],
+  [-1.85, 2.68], [1.85, 2.68], [-1.88, -0.95], [1.88, -0.95],
+  [-1.32, 0.2], [1.32, 0.2]
 ];
-let crewBody = null, crewHead = null, crewTyres = null, crewJacks = null;
+let crewTorso = null, crewBelt = null, crewHelmet = null, crewVisor = null;
+let crewLegs = null, crewBoots = null, crewArms = null;
+let crewGuns = null, crewJacks = null, crewTyres = null, crewTyreRings = null;
 const _cm = new THREE.Matrix4(), _cq = new THREE.Quaternion(), _cs = new THREE.Vector3(), _cp = new THREE.Vector3(), _ce = new THREE.Euler();
+
 function buildPitCrew() {
   const P = PITL;
   const total = P.teams.length * CREW_N;
-  crewBody = new THREE.InstancedMesh(new THREE.CapsuleGeometry(0.22, 1.0, 4, 8), new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap }), total);
-  crewHead = new THREE.InstancedMesh(new THREE.SphereGeometry(0.16, 10, 8), new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap }), total);
-  crewBody.castShadow = crewHead.castShadow = true;
-  const col = new THREE.Color();
+  const suitMat = () => new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: toonGradientMap });
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x161a22, roughness: 0.75, metalness: 0.1 });
+  const visorMat = new THREE.MeshStandardMaterial({ color: 0x090d14, roughness: 0.1, metalness: 0.9 });
+  const gunMat = new THREE.MeshStandardMaterial({ color: 0x3b4252, roughness: 0.35, metalness: 0.65 });
+  const jackMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.35, metalness: 0.7 });
+  const rubberMat = new THREE.MeshStandardMaterial({ color: 0x1b1e24, roughness: 0.85, metalness: 0.05 });
+  const ringC = document.createElement('canvas'); ringC.width = ringC.height = 128;
+  const rx2 = ringC.getContext('2d');
+  rx2.fillStyle = '#181b22'; rx2.fillRect(0, 0, 128, 128);
+  rx2.strokeStyle = '#ffffff'; rx2.lineWidth = 9;
+  rx2.beginPath(); rx2.arc(64, 64, 50, 0, Math.PI * 2); rx2.stroke();
+  rx2.fillStyle = '#2b303b'; rx2.beginPath(); rx2.arc(64, 64, 38, 0, Math.PI * 2); rx2.fill();
+  rx2.fillStyle = '#11141a'; rx2.beginPath(); rx2.arc(64, 64, 16, 0, Math.PI * 2); rx2.fill();
+  const ringTex = new THREE.CanvasTexture(ringC); ringTex.colorSpace = THREE.SRGBColorSpace;
+  const ringMat = new THREE.MeshStandardMaterial({ map: ringTex, color: 0xffffff, roughness: 0.5, metalness: 0.2 });
+
+  const torsoGeo = new THREE.CylinderGeometry(0.185, 0.145, 0.56, 8);
+  torsoGeo.scale(1.18, 1, 0.72);
+  const beltGeo = new THREE.BoxGeometry(0.31, 0.11, 0.20);
+  const helmGeo = new THREE.SphereGeometry(0.135, 12, 10);
+  helmGeo.scale(0.95, 1.04, 1.12);
+  const visorGeo = new THREE.BoxGeometry(0.19, 0.072, 0.075);
+  const legGeo = new THREE.CylinderGeometry(0.068, 0.055, 0.44, 7);
+  const bootGeo = new THREE.BoxGeometry(0.105, 0.085, 0.23);
+  const armGeo = new THREE.CylinderGeometry(0.05, 0.042, 0.34, 6);
+  // Pneumatic wheel gun (barrel + handle)
+  const gunGeo = new THREE.BoxGeometry(0.1, 0.14, 0.34);
+  // Quick-jack (cradle + angled lift bar)
+  const jackGeo = new THREE.BoxGeometry(0.28, 0.12, 1.45);
+  // Rounded pit tyre + coloured compound sidewall ring
+  const tyreGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.36, 16).rotateZ(Math.PI / 2);
+  const ringGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.372, 16).rotateZ(Math.PI / 2);
+
+  crewTorso = new THREE.InstancedMesh(torsoGeo, suitMat(), total);
+  crewBelt = new THREE.InstancedMesh(beltGeo, suitMat(), total);
+  const helmMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.22, metalness: 0.25 });
+  crewHelmet = new THREE.InstancedMesh(helmGeo, helmMat, total);
+  crewVisor = new THREE.InstancedMesh(visorGeo, visorMat, total);
+  crewLegs = new THREE.InstancedMesh(legGeo, suitMat(), total * 4);
+  crewBoots = new THREE.InstancedMesh(bootGeo, darkMat, total * 2);
+  crewArms = new THREE.InstancedMesh(armGeo, suitMat(), total * 4);
+  crewGuns = new THREE.InstancedMesh(gunGeo, gunMat, 16);
+  crewJacks = new THREE.InstancedMesh(jackGeo, jackMat, 8);
+  crewTyres = new THREE.InstancedMesh(tyreGeo, rubberMat, 24);
+  crewTyreRings = new THREE.InstancedMesh(ringGeo, ringMat, 24);
+
+  const col = new THREE.Color(), darkCol = new THREE.Color(), helmCol = new THREE.Color(), gloveCol = new THREE.Color(0x181c24);
+  function W2(k) { return -PIT_GAR_W / 2 + 1.0 + k * ((PIT_GAR_W - 2.0) / (CREW_N - 1)); }
+  P.crewIdleOff = W2;
   P.teams.forEach((t, ti) => {
     t.crew = [];
+    col.set(t.color);
+    darkCol.copy(col).lerp(new THREE.Color(0x0b0f19), 0.38);
+    helmCol.copy(col).lerp(new THREE.Color(0x111827), 0.28);
     for (let k = 0; k < CREW_N; k++) {
-      const idle = pitWorld(t.s - W2(k), P.garD + 1.4 + (k % 2) * 0.9);
-      t.crew.push({ x: idle.x, z: idle.z, y: idle.y, yaw: 0, crouch: 0 });
-      crewBody.setColorAt(ti * CREW_N + k, col.set(t.color));
-      crewHead.setColorAt(ti * CREW_N + k, col.set(t.color).lerp(new THREE.Color(0x0b0f19), 0.55));
+      const idx = ti * CREW_N + k;
+      const idle = pitWorld(t.s + W2(k), P.garD + 1.2 + (k % 2) * 0.9);
+      t.crew.push({ x: idle.x, z: idle.z, y: idle.y, yaw: 0, crouch: 0, armPitch: 0, armRaise: 0, armSpread: 0 });
+      crewTorso.setColorAt(idx, col);
+      crewBelt.setColorAt(idx, darkCol);
+      crewHelmet.setColorAt(idx, k < 2 ? new THREE.Color(0xf1f5f9) : helmCol);
+      for (let s = 0; s < 4; s++) {
+        crewLegs.setColorAt(idx * 4 + s, s < 2 ? col : darkCol);
+        crewArms.setColorAt(idx * 4 + s, s < 2 ? col : gloveCol);
+      }
     }
   });
-  function W2(k) { return -PIT_GAR_W / 2 + 1.2 + k * ((PIT_GAR_W - 2.4) / (CREW_N - 1)); }
-  P.crewIdleOff = W2;
-  crewTyres = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.36, 0.36, 0.36, 14).rotateZ(Math.PI / 2), new THREE.MeshToonMaterial({ color: 0x1e293b, gradientMap: toonGradientMap }), 16);
-  crewJacks = new THREE.InstancedMesh(new THREE.BoxGeometry(0.22, 0.18, 1.6), new THREE.MeshToonMaterial({ color: 0x94a3b8, gradientMap: toonGradientMap }), 4);
-  for (const m of [crewTyres, crewJacks]) { m.castShadow = true; m.frustumCulled = false; for (let i = 0; i < m.count; i++) m.setMatrixAt(i, _cm.makeScale(0, 0, 0)); }
-  crewBody.frustumCulled = crewHead.frustumCulled = false;
-  worldGroup.add(crewBody, crewHead, crewTyres, crewJacks);
+  const all = [crewTorso, crewBelt, crewHelmet, crewVisor, crewLegs, crewBoots, crewArms, crewGuns, crewJacks, crewTyres, crewTyreRings];
+  for (const m of all) {
+    m.castShadow = true;
+    m.frustumCulled = false;
+  }
+  for (const m of [crewGuns, crewJacks, crewTyres, crewTyreRings]) {
+    for (let i = 0; i < m.count; i++) m.setMatrixAt(i, _cm.makeScale(0, 0, 0));
+  }
+  worldGroup.add(...all);
   updatePitCrew(0);
 }
 
@@ -1349,97 +1444,234 @@ function teamOf(c) { return PITL.ok ? PITL.teams.find((t) => t.name === (c.isPla
 
 function updatePitCrew(dt) {
   const P = PITL;
-  if (!P.ok || !crewBody) return;
-  let tyreI = 0, jackI = 0;
-  const wheelZ = [1.92, 1.92, -1.68, -1.68], wheelX = [-0.8, 0.8, -0.79, 0.79];
+  if (!P.ok || !crewTorso) return;
+  let tyreI = 0, jackI = 0, gunI = 0;
+  const wheelZ = [1.92, 1.92, -1.68, -1.68], wheelX = [-0.82, 0.82, -0.80, 0.80];
+  const rCol = new THREE.Color();
+  const putPart = (mesh, idx, wx, wy, wz, rx, ry, rz, sx = 1, sy = 1, sz = 1) => {
+    _cp.set(wx, wy, wz);
+    _cq.setFromEuler(_ce.set(rx, ry, rz, 'YXZ'));
+    _cs.set(sx, sy, sz);
+    mesh.setMatrixAt(idx, _cm.compose(_cp, _cq, _cs));
+  };
+  const putTyre = (wx, wy, wz, yaw, comp) => {
+    if (tyreI >= crewTyres.count) return;
+    putPart(crewTyres, tyreI, wx, wy, wz, 0, yaw, 0);
+    putPart(crewTyreRings, tyreI, wx, wy, wz, 0, yaw, 0);
+    crewTyreRings.setColorAt(tyreI, rCol.set(COMPOUND_COLOR[comp] || '#eab308'));
+    tyreI++;
+  };
+
   P.teams.forEach((t, ti) => {
-    const st = t.stop; // { car, t, dur, done }
+    const st = t.stop;
     const car = st && st.car;
-    const active = car && car.pit && (car.pit.stage === 'stopped' || (car.pit.stage === 'lane' && car.pit.s > t.s - 140) || (car.pit.stage === 'exit' && car.pit.s < t.s + 6));
+    const active = car && car.pit && (car.pit.stage === 'stopped' || (car.pit.stage === 'lane' && car.pit.s > t.s - 140) || (car.pit.stage === 'exit' && car.pit.s < t.s + 8));
     const box = pitWorld(t.s, P.boxD);
     const nxt = pitWorld(t.s + 1, P.boxD);
     const hd = Math.atan2(nxt.x - box.x, nxt.z - box.z);
     const fx = Math.sin(hd), fz = Math.cos(hd), rx = Math.cos(hd), rz = -Math.sin(hd);
     const phase = car && car.pit.stage === 'stopped' ? car.pit.t : -1;
-    const dur = car && car.pit.dur;
+    const dur = car && car.pit ? car.pit.dur : 2.4;
+    const oldComp = (car && car.pit && car.pit.oldCompound) || (car && car.compound) || 'S';
+    const newComp = (car && car.pit && car.pit.newCompound) || 'M';
+
+    // Overhead release traffic light: red during stop, amber as jacks drop, green on release
+    if (t.releaseMat) {
+      if (car && car.pit && car.pit.stage === 'stopped') {
+        const colHex = phase > dur - 0.15 ? 0x22c55e : phase > dur - 0.48 ? 0xf59e0b : 0xef4444;
+        t.releaseMat.emissive.setHex(colHex);
+        t.releaseMat.emissiveIntensity = 1.8;
+      } else if (car && car.pit && car.pit.stage === 'exit' && car.pit.s < t.s + 12) {
+        t.releaseMat.emissive.setHex(0x22c55e);
+        t.releaseMat.emissiveIntensity = 1.6;
+      } else {
+        t.releaseMat.emissive.setHex(0x000000);
+        t.releaseMat.emissiveIntensity = 0;
+      }
+    }
+
     t.crew.forEach((m, k) => {
-      let tx, tz, ty = box.y, yaw, crouch = 0;
+      let tx, tz, ty = box.y, yaw, crouch = 0, armPitch = 0.08, armRaise = 0, armSpread = 0;
       if (active) {
-        const [lx, lz] = CREW_STATIONS[k];
+        let [lx, lz] = CREW_STATIONS[k];
+        // Front jack steps cleanly aside before release so the car never clips him
+        if (k === 0) {
+          const clear = (phase >= 0 && phase > dur - 0.55) || (car.pit.stage === 'exit');
+          if (clear) { lx += -P.side * 1.45; lz += 0.25; }
+          crouch = phase >= 0 && phase < dur - 0.45 ? 0.35 : 0.1;
+          armPitch = clear ? 0.2 : -0.75;
+        } else if (k === 1) {
+          crouch = phase >= 0 && phase < dur - 0.4 ? 0.45 : 0.15;
+          armPitch = -0.8;
+        } else if (k >= 2 && k <= 5) {
+          // Wheel gunners: kneel facing wheel, lunge in on nut-off and nut-on, raise arm when done
+          const w = k - 2, sgn = Math.sign(wheelX[w]);
+          const zip = phase >= 0 && ((phase > 0.15 && phase < 0.62) || (phase > 1.32 && phase < 1.82));
+          const done = phase >= 0 && phase >= 1.82;
+          lx -= sgn * (zip ? 0.28 : 0);
+          crouch = done ? 0.45 : 0.92;
+          armPitch = done ? -0.35 : -1.18;
+          armRaise = done ? 1 : 0;
+        } else if (k >= 6 && k <= 9) {
+          // Tyre-off crew: step in to pull old tyre outward at 0.50-0.95s, then step back holding it
+          const w = k - 6, sgn = Math.sign(wheelX[w]);
+          const pull = phase >= 0 && phase > 0.50 && phase < 1.05 ? Math.sin(Math.min(1, (phase - 0.50) / 0.55) * Math.PI) : 0;
+          const hold = phase >= 0 && phase >= 0.85;
+          lx -= sgn * (pull * 0.45 - (hold ? 0.38 : 0));
+          lz += (wheelZ[w] - lz) * pull * 0.4;
+          crouch = 0.55 + pull * 0.25;
+          armPitch = -0.95;
+          armSpread = hold || pull > 0.1 ? 0.28 : 0.12;
+        } else if (k >= 10 && k <= 13) {
+          // Tyre-on crew: wait holding fresh tyre, lunge in to fit at 0.90-1.35s, then step clear
+          const w = k - 10, sgn = Math.sign(wheelX[w]);
+          const fit = phase >= 0 && phase > 0.88 && phase < 1.38 ? Math.sin(Math.min(1, (phase - 0.88) / 0.50) * Math.PI) : 0;
+          const done = phase >= 0 && phase >= 1.38;
+          lx -= sgn * (fit * 0.48 - (done ? 0.4 : 0));
+          lz += (wheelZ[w] - lz) * fit * 0.45;
+          crouch = done ? 0.25 : 0.6 + fit * 0.22;
+          armPitch = done ? 0.1 : -0.98;
+          armSpread = done ? 0 : 0.3;
+        } else {
+          // Sidepod stabilisers
+          crouch = 0.45;
+          armPitch = -0.95;
+          armSpread = 0.18;
+        }
         tx = box.x + rx * lx + fx * lz;
         tz = box.z + rz * lx + fz * lz;
-        yaw = Math.atan2(box.x - tx, box.z - tz);
-        if (k >= 2 && k <= 5) crouch = 0.45;
-        if (phase >= 0 && k >= 6 && k <= 9) {
-          // Tyre carriers: step in to pull the old tyre, swap, then fit the new one
-          const w = k - 6;
-          const inT = (phase > 0.45 && phase < 0.9) || (phase > 1.0 && phase < 1.4) ? 1 : 0;
-          tx -= rx * Math.sign(wheelX[w]) * 0.55 * inT;
-          tz -= rz * Math.sign(wheelX[w]) * 0.55 * inT;
-          crouch = 0.25 * inT;
+        if (k >= 2 && k <= 13) {
+          const w = (k - 2) % 4;
+          const wx = box.x + rx * wheelX[w] + fx * wheelZ[w], wz = box.z + rz * wheelX[w] + fz * wheelZ[w];
+          yaw = Math.atan2(wx - tx, wz - tz);
+        } else {
+          yaw = Math.atan2(box.x - tx, box.z - tz);
         }
-        if (k === 11 && phase >= 0 && phase > dur - 0.3) yaw += 0.9;
       } else {
-        const idle = pitWorld(t.s + P.crewIdleOff(k), P.garD + 1.4 + (k % 2) * 0.9);
+        const idle = pitWorld(t.s + P.crewIdleOff(k), P.garD + 1.2 + (k % 2) * 0.9);
         tx = idle.x; tz = idle.z; ty = idle.y;
         yaw = Math.atan2(box.x - tx, box.z - tz);
       }
-      const kk = Math.min(1, dt * (active ? 6 : 2.2));
+      const kk = dt === 0 ? 1 : Math.min(1, dt * (active ? 8 : 2.5));
       m.x += (tx - m.x) * kk; m.z += (tz - m.z) * kk; m.y = ty;
-      m.crouch += (crouch - m.crouch) * Math.min(1, dt * 10);
+      m.crouch += (crouch - m.crouch) * (dt === 0 ? 1 : Math.min(1, dt * 11));
+      m.armPitch += (armPitch - m.armPitch) * (dt === 0 ? 1 : Math.min(1, dt * 12));
+      m.armRaise += (armRaise - m.armRaise) * (dt === 0 ? 1 : Math.min(1, dt * 12));
+      m.armSpread += (armSpread - m.armSpread) * (dt === 0 ? 1 : Math.min(1, dt * 10));
       m.yaw = yaw;
-      const bob = active && phase >= 0 && k >= 2 && k <= 5 && phase > 0.5 && phase < 1.5 ? Math.sin(phase * 40) * 0.03 : 0;
-      const h = 1 - m.crouch * 0.4;
-      _cp.set(m.x, m.y + 0.71 * h + bob, m.z);
-      _cq.setFromEuler(_ce.set(m.crouch * 0.5, m.yaw, 0, 'YXZ'));
-      _cs.set(1, h, 1);
-      crewBody.setMatrixAt(ti * CREW_N + k, _cm.compose(_cp, _cq, _cs));
-      _cp.set(m.x + Math.sin(m.yaw) * m.crouch * 0.35, m.y + 1.6 * h + bob, m.z + Math.cos(m.yaw) * m.crouch * 0.35);
-      _cs.set(1, 1, 1);
-      crewHead.setMatrixAt(ti * CREW_N + k, _cm.compose(_cp, _cq, _cs));
-    });
-    if (phase >= 0) {
-      // Jacks under the nose and gearbox while the car is up
-      const lifted = car.jack > 0.01;
-      for (const [k, lz] of [[0, 3.1], [1, -2.8]]) {
-        if (jackI >= crewJacks.count) break;
-        _cp.set(box.x + fx * lz, box.y + 0.12 + car.jack, box.z + fz * lz);
-        _cq.setFromEuler(_ce.set(0, hd, 0));
-        crewJacks.setMatrixAt(jackI++, _cm.compose(_cp, _cq, _cs.set(1, 1, lifted ? 1 : 0.6)));
+
+      // Pose articulated human skeleton in world space
+      const idx = ti * CREW_N + k;
+      const mfX = Math.sin(m.yaw), mfZ = Math.cos(m.yaw), mrX = Math.cos(m.yaw), mrZ = -Math.sin(m.yaw);
+      const cr = m.crouch;
+      const vib = active && phase >= 0 && k >= 2 && k <= 5 && ((phase > 0.15 && phase < 0.62) || (phase > 1.32 && phase < 1.82)) ? Math.sin(phase * 55) * 0.018 : 0;
+      const hipY = m.y + 0.88 - cr * 0.42 + vib;
+      const lean = cr * 0.42;
+      const shFwd = Math.sin(lean) * 0.46;
+      const shY = hipY + Math.cos(lean) * 0.48;
+
+      // Pelvis / belt
+      putPart(crewBelt, idx, m.x, hipY, m.z, lean * 0.4, m.yaw, 0);
+      // Torso
+      putPart(crewTorso, idx, m.x + mfX * shFwd * 0.55, hipY + Math.cos(lean) * 0.27, m.z + mfZ * shFwd * 0.55, lean, m.yaw, 0);
+      // Helmet + visor facing forward
+      const hX = m.x + mfX * (shFwd + 0.05), hY = shY + 0.19, hZ = m.z + mfZ * (shFwd + 0.05);
+      putPart(crewHelmet, idx, hX, hY, hZ, lean * 0.35, m.yaw, 0);
+      putPart(crewVisor, idx, hX + mfX * 0.11, hY + 0.01, hZ + mfZ * 0.11, lean * 0.35, m.yaw, 0);
+
+      // Legs (thigh + shin) + boots
+      const thighPitch = -cr * 1.05;
+      const shinPitch = cr * 0.78;
+      for (let sideS = 0; sideS < 2; sideS++) {
+        const sgn = sideS === 0 ? -1 : 1;
+        const lx = mrX * sgn * 0.11, lz = mrZ * sgn * 0.11;
+        const kneeF = Math.sin(-thighPitch) * 0.38;
+        const kneeY = hipY - Math.cos(thighPitch) * 0.38;
+        putPart(crewLegs, idx * 4 + sideS, m.x + lx + mfX * kneeF * 0.5, (hipY + kneeY) * 0.5, m.z + lz + mfZ * kneeF * 0.5, thighPitch, m.yaw, 0);
+        const footF = kneeF - Math.sin(shinPitch) * 0.34;
+        const footY = Math.max(m.y + 0.05, kneeY - Math.cos(shinPitch) * 0.38);
+        putPart(crewLegs, idx * 4 + 2 + sideS, m.x + lx + mfX * (kneeF + footF) * 0.5, (kneeY + footY) * 0.5, m.z + lz + mfZ * (kneeF + footF) * 0.5, shinPitch, m.yaw, 0);
+        putPart(crewBoots, idx * 2 + sideS, m.x + lx + mfX * (footF + 0.05), m.y + 0.045, m.z + lz + mfZ * (footF + 0.05), 0, m.yaw, 0);
       }
-      // Old tyres off (0.5-0.95 s), new tyres on (0.95-1.35 s)
-      for (let w = 0; w < 4 && tyreI < crewTyres.count - 1; w++) {
+
+      // Arms (upper arm + forearm/glove)
+      for (let sideS = 0; sideS < 2; sideS++) {
+        const sgn = sideS === 0 ? -1 : 1;
+        const raised = sideS === 1 ? m.armRaise : 0;
+        const ap = raised > 0.1 ? -Math.PI * 0.85 * raised : m.armPitch;
+        const sp = m.armSpread * sgn;
+        const sx0 = m.x + mfX * shFwd + mrX * sgn * 0.23;
+        const sz0 = m.z + mfZ * shFwd + mrZ * sgn * 0.23;
+        const eF = Math.sin(-ap) * 0.3, eY = shY - Math.cos(ap) * 0.3;
+        putPart(crewArms, idx * 4 + sideS, sx0 + mfX * eF * 0.5 + mrX * sp * 0.35, (shY + eY) * 0.5, sz0 + mfZ * eF * 0.5 + mrZ * sp * 0.35, ap, m.yaw, -sp * 0.6);
+        const fp = raised > 0.1 ? ap : Math.max(-1.5, ap - 0.35);
+        const hF = eF + Math.sin(-fp) * 0.28, hY2 = eY - Math.cos(fp) * 0.28;
+        putPart(crewArms, idx * 4 + 2 + sideS, sx0 + mfX * (eF + hF) * 0.5 + mrX * sp * 0.7, (eY + hY2) * 0.5, sz0 + mfZ * (eF + hF) * 0.5 + mrZ * sp * 0.7, fp, m.yaw, -sp * 0.3);
+      }
+
+      // Pneumatic wheel gun in each gunner's hands while active
+      if (active && k >= 2 && k <= 5 && gunI < crewGuns.count) {
+        const gFwd = shFwd + 0.44;
+        const gY = Math.max(m.y + 0.34, shY - 0.14);
+        putPart(crewGuns, gunI++, m.x + mfX * gFwd, gY, m.z + mfZ * gFwd, 0, m.yaw, 0);
+      }
+
+      // Fresh tyres held by tyre-on crew (10..13) as the car approaches and until fitted
+      if (active && k >= 10 && k <= 13 && (phase < 0 || phase < 0.92)) {
+        const w = k - 10;
+        putTyre(m.x + mfX * 0.46, m.y + 0.44, m.z + mfZ * 0.46, hd, newComp);
+      }
+      // Old tyres held by tyre-off crew (6..9) after removal
+      if (active && k >= 6 && k <= 9 && phase >= 0.98) {
+        putTyre(m.x + mfX * 0.46, m.y + 0.44, m.z + mfZ * 0.46, hd, oldComp);
+      }
+    });
+
+    if (active) {
+      // Front & rear quick-jacks: tilt down to lift car, swing clear with front jackman
+      const lifted = car.jack > 0.01;
+      const frontClear = phase >= 0 && phase > dur - 0.55 || (car.pit.stage === 'exit');
+      if (jackI < crewJacks.count) {
+        const fOff = frontClear ? -P.side * 1.65 : 0;
+        const fFwd = frontClear ? 3.45 : 3.05;
+        putPart(crewJacks, jackI++, box.x + fx * fFwd + rx * fOff, box.y + 0.14 + (lifted ? car.jack : 0), box.z + fz * fFwd + rz * fOff, lifted ? 0.12 : 0.02, hd, 0);
+      }
+      if (jackI < crewJacks.count) {
+        putPart(crewJacks, jackI++, box.x + fx * -2.75, box.y + 0.14 + (lifted ? car.jack : 0), box.z + fz * -2.75, lifted ? -0.12 : -0.02, hd, 0);
+      }
+    }
+
+    if (phase >= 0) {
+      // Active wheel swap animation: old tyre pulled off (0.58-0.98s), fresh tyre slotted on (0.92-1.32s)
+      for (let w = 0; w < 4; w++) {
         const sgn = Math.sign(wheelX[w]);
         const wx = box.x + rx * wheelX[w] + fx * wheelZ[w], wz = box.z + rz * wheelX[w] + fz * wheelZ[w];
-        const out = (a) => [wx + rx * sgn * a, wz + rz * sgn * a];
-        if (phase > 0.5 && phase < 1.6) {
-          const a = Math.min(1, (phase - 0.5) / 0.4);
-          const [ox, oz] = out(0.4 + a * 1.6);
-          _cp.set(ox, box.y + 0.36 + car.jack * (1 - a), oz);
-          _cq.setFromEuler(_ce.set(0, hd, 0));
-          crewTyres.setMatrixAt(tyreI++, _cm.compose(_cp, _cq, _cs.set(1, 1, 1)));
+        if (phase > 0.58 && phase < 0.98) {
+          const a = (phase - 0.58) / 0.40;
+          putTyre(wx + rx * sgn * (0.2 + a * 1.15), box.y + 0.36 + car.jack * (1 - a * 0.5), wz + rz * sgn * (0.2 + a * 1.15), hd, oldComp);
         }
-        if (phase > 0.75 && phase < 1.35) {
-          const a = Math.max(0, Math.min(1, (phase - 0.95) / 0.4));
-          const [ox, oz] = out(1.6 * (1 - a));
-          _cp.set(ox, box.y + 0.36 + car.jack, oz);
-          _cq.setFromEuler(_ce.set(0, hd, 0));
-          crewTyres.setMatrixAt(tyreI++, _cm.compose(_cp, _cq, _cs.set(1, 1, 1)));
+        if (phase >= 0.92 && phase < 1.32) {
+          const a = (phase - 0.92) / 0.40;
+          putTyre(wx + rx * sgn * (1.25 * (1 - a)), box.y + 0.36 + car.jack, wz + rz * sgn * (1.25 * (1 - a)), hd, newComp);
         }
       }
     }
   });
-  for (let i = tyreI; i < crewTyres.count; i++) crewTyres.setMatrixAt(i, _cm.makeScale(0, 0, 0));
+
+  for (let i = tyreI; i < crewTyres.count; i++) { crewTyres.setMatrixAt(i, _cm.makeScale(0, 0, 0)); crewTyreRings.setMatrixAt(i, _cm.makeScale(0, 0, 0)); }
   for (let i = jackI; i < crewJacks.count; i++) crewJacks.setMatrixAt(i, _cm.makeScale(0, 0, 0));
-  for (const m of [crewBody, crewHead, crewTyres, crewJacks]) m.instanceMatrix.needsUpdate = true;
-  if (crewBody.instanceColor) crewBody.instanceColor.needsUpdate = true;
-  if (crewHead.instanceColor) crewHead.instanceColor.needsUpdate = true;
+  for (let i = gunI; i < crewGuns.count; i++) crewGuns.setMatrixAt(i, _cm.makeScale(0, 0, 0));
+  for (const m of [crewTorso, crewBelt, crewHelmet, crewVisor, crewLegs, crewBoots, crewArms, crewGuns, crewJacks, crewTyres, crewTyreRings]) {
+    m.instanceMatrix.needsUpdate = true;
+    if (m.instanceColor) m.instanceColor.needsUpdate = true;
+  }
 }
 
 /* --- driving through the pit lane (player and AI share this) --- */
 function pitEnter(c, s) {
   const t = teamOf(c);
-  c.pit = { stage: 'lane', s, v: c.speed, s0: s, d0: PITL.side * (c.isPlayer ? (c.lat || 0) : c.laneOffset), t: 0, team: t, sb: t ? t.s : 0, dur: 2.4 };
+  const nextComp = state.theme === 'storm' ? 'I' : (c.lap >= TOTAL_LAPS ? 'S' : (c.compound === 'S' ? 'M' : 'S'));
+  c.pit = { stage: 'lane', s, v: c.speed, s0: s, d0: PITL.side * (c.isPlayer ? (c.lat || 0) : c.laneOffset), t: 0, team: t, sb: t ? t.s : 0, dur: 2.4, oldCompound: c.compound, newCompound: nextComp };
   c.jack = 0;
 }
 
@@ -1462,7 +1694,7 @@ function pitStep(c, dt) {
   } else if (pit.stage === 'stopped') {
     pit.v = 0;
     pit.t += dt;
-    c.jack = pit.t < 0.25 ? 0 : pit.t < 0.4 ? (pit.t - 0.25) / 0.15 * 0.07 : pit.t > pit.dur - 0.3 ? Math.max(0, (pit.dur - 0.12 - pit.t) / 0.18) * 0.07 : 0.07;
+    c.jack = pit.t < 0.22 ? 0 : pit.t < 0.38 ? (pit.t - 0.22) / 0.16 * 0.11 : pit.t > pit.dur - 0.45 ? Math.max(0, (pit.dur - 0.24 - pit.t) / 0.21) * 0.11 : 0.11;
     if (!pit.fitted && pit.t > 1.3) {
       pit.fitted = true;
       c.compound = pit.newCompound || (state.theme === 'storm' ? 'I' : (c.lap >= TOTAL_LAPS ? 'S' : 'M'));
