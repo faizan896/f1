@@ -6,63 +6,105 @@ import { CIRCUITS, TEAMS, ThemeMode } from '../game/constants';
 import { CircuitData, sampleTrack } from '../game/trackMath';
 import { useGameStore } from '../game/store';
 
-function makeAsphaltTexture(): THREE.CanvasTexture {
+function makeAsphaltTextures(): { map: THREE.CanvasTexture; bump: THREE.CanvasTexture } {
   const c = document.createElement('canvas');
   c.width = 512;
   c.height = 512;
   const g = c.getContext('2d')!;
-  g.fillStyle = '#2d3138';
+  g.fillStyle = '#262930';
   g.fillRect(0, 0, 512, 512);
-  // Subtle aggregate grain + racing-line rubber + faint lane seams
-  for (let i = 0; i < 6000; i++) {
-    const v = 36 + Math.floor(Math.random() * 26);
-    g.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
+
+  // Subtle paver seams + rubbered-in dark racing groove
+  g.fillStyle = 'rgba(12,14,18,0.34)';
+  g.fillRect(150, 0, 212, 512);
+  g.fillStyle = 'rgba(255,255,255,0.04)';
+  g.fillRect(255, 0, 2, 512);
+
+  // Realistic coarse aggregate tarmac grain
+  for (let i = 0; i < 12000; i++) {
+    const v = 30 + Math.floor(Math.random() * 28);
+    g.fillStyle = `rgb(${v},${v + 1},${v + 4})`;
     g.fillRect(Math.random() * 512, Math.random() * 512, 2, 2);
   }
-  g.fillStyle = 'rgba(15,17,22,0.28)';
-  g.fillRect(140, 0, 232, 512);
   // Crisp white FIA track-limit lines
-  g.fillStyle = '#e5e7eb';
-  g.fillRect(14, 0, 10, 512);
-  g.fillRect(488, 0, 10, 512);
+  g.fillStyle = '#e2e8f0';
+  g.fillRect(14, 0, 9, 512);
+  g.fillRect(489, 0, 9, 512);
+
+  const map = new THREE.CanvasTexture(c);
+  map.wrapS = THREE.RepeatWrapping;
+  map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(1, 240);
+  map.anisotropy = 8;
+  map.colorSpace = THREE.SRGBColorSpace;
+
+  const bump = new THREE.CanvasTexture(c);
+  bump.wrapS = THREE.RepeatWrapping;
+  bump.wrapT = THREE.RepeatWrapping;
+  bump.repeat.set(1, 240);
+  return { map, bump };
+}
+
+function makeBarrierBoardTexture(circuitName: string): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 1024;
+  c.height = 128;
+  const g = c.getContext('2d')!;
+  const panels = [
+    { bg: '#0f172a', fg: '#f8fafc', txt: 'APEX GP' },
+    { bg: '#dc2626', fg: '#ffffff', txt: 'FORMULA 2026' },
+    { bg: '#111827', fg: '#facc15', txt: 'PIT WALL' },
+    { bg: '#1e293b', fg: '#38bdf8', txt: circuitName },
+  ];
+  panels.forEach((p, i) => {
+    const x = i * 256;
+    g.fillStyle = p.bg;
+    g.fillRect(x, 0, 256, 128);
+    g.fillStyle = 'rgba(255,255,255,0.12)';
+    g.fillRect(x, 0, 256, 8);
+    g.fillStyle = p.fg;
+    g.font = 'bold 28px sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(p.txt, x + 128, 66);
+  });
   const tex = new THREE.CanvasTexture(c);
   tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(1, 220);
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.repeat.set(42, 1);
   tex.anisotropy = 8;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
-function makeKerbTexture(): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 64;
-  c.height = 256;
-  const g = c.getContext('2d')!;
-  for (let i = 0; i < 8; i++) {
-    g.fillStyle = i % 2 === 0 ? '#dc2626' : '#f8fafc';
-    g.fillRect(0, i * 32, 64, 32);
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(1, 90);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-function makeFacadeTexture(isNight: boolean): THREE.CanvasTexture {
+function makeFacadeTexture(isNight: boolean, isMonaco: boolean): THREE.CanvasTexture {
   const c = document.createElement('canvas');
   c.width = 256;
-  c.height = 256;
+  c.height = 512;
   const g = c.getContext('2d')!;
-  g.fillStyle = isNight ? '#272c36' : '#d8cfc0';
-  g.fillRect(0, 0, 256, 256);
-  for (let r = 0; r < 8; r++) {
-    for (let col = 0; col < 6; col++) {
-      const lit = isNight && ((r * 7 + col * 13) % 5 === 0);
-      g.fillStyle = lit ? '#fde68a' : (isNight ? '#11151d' : '#2d3748');
-      g.fillRect(10 + col * 40, 8 + r * 30, 22, 18);
+  // Warm plaster / stone base + dark ground-floor shopfront
+  g.fillStyle = isNight ? '#1e232d' : isMonaco ? '#d9c3a5' : '#cbd2db';
+  g.fillRect(0, 0, 256, 512);
+  g.fillStyle = isNight ? '#11141b' : '#3a322a';
+  g.fillRect(0, 430, 256, 82);
+  // Shopfront awning stripe
+  g.fillStyle = isMonaco ? '#991b1b' : '#1e3a5f';
+  g.fillRect(0, 424, 256, 12);
+
+  for (let r = 0; r < 11; r++) {
+    const y = 14 + r * 36;
+    // Subtle cornice / balcony ledge
+    g.fillStyle = isNight ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.09)';
+    g.fillRect(0, y + 24, 256, 4);
+    for (let col = 0; col < 5; col++) {
+      const x = 14 + col * 48;
+      const lit = isNight && ((r * 11 + col * 7) % 6 === 0);
+      // Shutters / frames
+      g.fillStyle = isNight ? '#141820' : isMonaco ? '#6b4f3a' : '#475569';
+      g.fillRect(x - 3, y - 2, 30, 24);
+      // Reflective glass pane
+      g.fillStyle = lit ? '#fde68a' : (isNight ? '#0a0e16' : '#263547');
+      g.fillRect(x, y, 24, 20);
     }
   }
   const tex = new THREE.CanvasTexture(c);
@@ -98,16 +140,57 @@ function buildRibbonGeometry(data: CircuitData, halfW: number, yOff = 0): THREE.
   return geo;
 }
 
+// Corner-only red/white FIA kerbs (never runs down flat straights!)
+function buildCornerKerbsGeometry(data: CircuitData, halfW: number): THREE.BufferGeometry {
+  const pts = data.pts;
+  const n = pts.length;
+  const pos: number[] = [];
+  const col: number[] = [];
+  const idx: number[] = [];
+  let vtx = 0;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    if (!a.kerb && !b.kerb) continue;
+    const isRed = i % 2 === 0;
+    const cr = isRed ? 0.84 : 0.94;
+    const cg = isRed ? 0.14 : 0.95;
+    const cb = isRed ? 0.14 : 0.96;
+    for (const side of [-1, 1]) {
+      const w0 = halfW + 0.02;
+      const w1 = halfW + 1.08;
+      pos.push(
+        a.x + a.nx * side * w0, a.y + 0.04, a.z + a.nz * side * w0,
+        a.x + a.nx * side * w1, a.y + 0.08, a.z + a.nz * side * w1,
+        b.x + b.nx * side * w0, b.y + 0.04, b.z + b.nz * side * w0,
+        b.x + b.nx * side * w1, b.y + 0.08, b.z + b.nz * side * w1
+      );
+      for (let k = 0; k < 4; k++) col.push(cr, cg, cb);
+      idx.push(vtx, vtx + 1, vtx + 2, vtx + 1, vtx + 3, vtx + 2);
+      vtx += 4;
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
 function buildBarrierGeometry(data: CircuitData, side: -1 | 1, offset: number, height = 1.25): THREE.BufferGeometry {
   const pts = data.pts;
   const n = pts.length;
   const pos: number[] = [];
+  const uvs: number[] = [];
   const idx: number[] = [];
   for (let i = 0; i <= n; i++) {
     const p = pts[i % n];
     const bx = p.x + p.nx * side * offset;
     const bz = p.z + p.nz * side * offset;
     pos.push(bx, p.y - 0.1, bz, bx, p.y + height, bz);
+    const u = side > 0 ? 1 - i / n : i / n;
+    uvs.push(u, 0, u, 1);
     if (i < n) {
       const a = i * 2, b = a + 1, c = a + 2, d = a + 3;
       if (side > 0) idx.push(a, b, c, b, d, c);
@@ -116,6 +199,7 @@ function buildBarrierGeometry(data: CircuitData, side: -1 | 1, offset: number, h
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setIndex(idx);
   geo.computeVertexNormals();
   return geo;
@@ -129,23 +213,24 @@ export const CircuitWorld: React.FC<{ data: CircuitData; theme: ThemeMode }> = (
   const phase = useGameStore((s) => s.phase);
   const ferrisRef = useRef<THREE.Group>(null);
   const crowdRef = useRef<THREE.InstancedMesh>(null);
+  const fencePostRef = useRef<THREE.InstancedMesh>(null);
 
-  const asphaltTex = useMemo(() => makeAsphaltTexture(), []);
-  const kerbTex = useMemo(() => makeKerbTexture(), []);
-  const facadeTex = useMemo(() => makeFacadeTexture(isNight), [isNight]);
+  const asphalt = useMemo(() => makeAsphaltTextures(), []);
+  const barrierTex = useMemo(() => makeBarrierBoardTexture(cfg.name), [cfg.name]);
+  const facadeTex = useMemo(() => makeFacadeTexture(isNight, data.slug === 'monaco'), [isNight, data.slug]);
 
-  const { roadGeo, kerbLGeo, kerbRGeo, wallLGeo, wallRGeo } = useMemo(() => {
+  const { roadGeo, kerbGeo, runoffGeo, wallLGeo, wallRGeo } = useMemo(() => {
     const hw = cfg.trackHalfW;
     return {
       roadGeo: buildRibbonGeometry(data, hw, 0.02),
-      kerbLGeo: buildRibbonGeometry(data, hw + 1.15, 0.005),
-      kerbRGeo: buildRibbonGeometry(data, hw + 2.6, -0.02),
-      wallLGeo: buildBarrierGeometry(data, -1, hw + 2.8, 1.35),
-      wallRGeo: buildBarrierGeometry(data, 1, hw + 2.8, 1.35),
+      kerbGeo: buildCornerKerbsGeometry(data, hw),
+      runoffGeo: buildRibbonGeometry(data, hw + 3.0, -0.02),
+      wallLGeo: buildBarrierGeometry(data, -1, hw + 2.8, 1.3),
+      wallRGeo: buildBarrierGeometry(data, 1, hw + 2.8, 1.3),
     };
   }, [data, cfg.trackHalfW]);
 
-  // Pit lane garages along the start/finish straight
+  // Pit lane garages along start/finish straight
   const garages = useMemo(() => {
     const list: { x: number; y: number; z: number; rotY: number; team: typeof TEAMS[0] }[] = [];
     for (let i = 0; i < TEAMS.length; i++) {
@@ -163,30 +248,53 @@ export const CircuitWorld: React.FC<{ data: CircuitData; theme: ThemeMode }> = (
     return list;
   }, [data, cfg.pitSide, cfg.trackHalfW]);
 
-  // FIA Marshal Digital Light Panels around the track
+  // FIA Marshal Digital Light Panels + Open-Frame TV Broadcast Towers
   const marshalPanels = useMemo(() => {
-    const arr: { x: number; y: number; z: number; rotY: number }[] = [];
+    const arr: { x: number; y: number; z: number; rotY: number; tower: boolean }[] = [];
     for (let i = 0; i < 16; i++) {
       const p = sampleTrack(data, i / 16);
       const side = i % 2 === 0 ? 1 : -1;
-      const d = side * (cfg.trackHalfW + 3.4);
+      const d = side * (cfg.trackHalfW + 3.5);
       arr.push({
         x: p.x + p.nx * d,
-        y: p.y + 1.9,
+        y: p.y,
         z: p.z + p.nz * d,
         rotY: Math.atan2(p.tx, p.tz),
+        tower: i % 3 === 0,
       });
     }
     return arr;
   }, [data, cfg.trackHalfW]);
 
-  // Start gantry position at u = 0
+  // Start gantry at u = 0
   const startPose = useMemo(() => {
     const p = sampleTrack(data, 0);
     return { x: p.x, y: p.y, z: p.z, rotY: Math.atan2(p.tx, p.tz) };
   }, [data]);
 
-  // Instanced OSM city buildings (1 draw call for all 750 real buildings!)
+  // Catch-fence posts (instanced around the track perimeter)
+  React.useLayoutEffect(() => {
+    const m = fencePostRef.current;
+    if (!m) return;
+    const dummy = new THREE.Object3D();
+    let idx = 0;
+    const step = Math.max(1, Math.floor(data.pts.length / 180));
+    for (let i = 0; i < data.pts.length && idx < 360; i += step) {
+      const p = data.pts[i];
+      for (const side of [-1, 1]) {
+        if (idx >= 360) break;
+        const d = side * (cfg.trackHalfW + 2.95);
+        dummy.position.set(p.x + p.nx * d, p.y + 2.1, p.z + p.nz * d);
+        dummy.scale.set(0.08, 4.2, 0.08);
+        dummy.updateMatrix();
+        m.setMatrixAt(idx++, dummy.matrix);
+      }
+    }
+    m.count = idx;
+    m.instanceMatrix.needsUpdate = true;
+  }, [data, cfg.trackHalfW]);
+
+  // Instanced OpenStreetMap city buildings
   const bldMeshRef = useRef<THREE.InstancedMesh>(null);
   React.useLayoutEffect(() => {
     const m = bldMeshRef.current;
@@ -194,10 +302,10 @@ export const CircuitWorld: React.FC<{ data: CircuitData; theme: ThemeMode }> = (
     const dummy = new THREE.Object3D();
     const color = new THREE.Color();
     const palette = isNight
-      ? ['#2c3340', '#232934', '#313946', '#28303d']
+      ? ['#262c38', '#1e242f', '#2b3240', '#232934']
       : data.slug === 'monaco'
-        ? ['#e6d5bc', '#dfbfa3', '#d4c8b8', '#cbb89d']
-        : ['#d4d8dd', '#c7ccd4', '#dde1e6', '#b8bec7'];
+        ? ['#e0c9aa', '#d6b394', '#cbbba6', '#c8aa8a']
+        : ['#cfd5dc', '#c0c7d0', '#d8dde3', '#b3bac4'];
 
     data.buildings.forEach((b, i) => {
       let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
@@ -207,8 +315,8 @@ export const CircuitWorld: React.FC<{ data: CircuitData; theme: ThemeMode }> = (
         if (wz < minZ) minZ = wz;
         if (wz > maxZ) maxZ = wz;
       }
-      const sx = Math.max(5, Math.min(48, maxX - minX));
-      const sz = Math.max(5, Math.min(48, maxZ - minZ));
+      const sx = Math.max(5, Math.min(46, maxX - minX));
+      const sz = Math.max(5, Math.min(46, maxZ - minZ));
       dummy.position.set(b.cx, b.h * 0.5 - 0.5, b.cz);
       dummy.scale.set(sx, b.h, sz);
       dummy.rotation.set(0, 0, 0);
@@ -221,7 +329,7 @@ export const CircuitWorld: React.FC<{ data: CircuitData; theme: ThemeMode }> = (
     if (m.instanceColor) m.instanceColor.needsUpdate = true;
   }, [data, isNight]);
 
-  // Main Grandstand structure directly under the 3D crowd
+  // Main Grandstand + 3D Spectators strictly seated on concrete tiers
   const standPose = useMemo(() => {
     const p = sampleTrack(data, 0.004);
     const side = -cfg.pitSide;
@@ -234,7 +342,6 @@ export const CircuitWorld: React.FC<{ data: CircuitData; theme: ThemeMode }> = (
     };
   }, [data, cfg.pitSide, cfg.trackHalfW]);
 
-  // 3D Instanced Cheering Grandstand Spectators seated on the concrete tiers
   React.useLayoutEffect(() => {
     const m = crowdRef.current;
     if (!m) return;
@@ -249,7 +356,7 @@ export const CircuitWorld: React.FC<{ data: CircuitData; theme: ThemeMode }> = (
         const side = -cfg.pitSide;
         const dist = cfg.trackHalfW + 8.6 + row * 1.25;
         dummy.position.set(p.x + p.nx * side * dist, p.y + 1.05 + row * 0.62, p.z + p.nz * side * dist);
-        dummy.scale.set(0.38, 0.72, 0.38);
+        dummy.scale.set(0.36, 0.68, 0.36);
         dummy.updateMatrix();
         m.setMatrixAt(idx, dummy.matrix);
         col.set(shirts[idx % shirts.length]);
@@ -274,109 +381,165 @@ export const CircuitWorld: React.FC<{ data: CircuitData; theme: ThemeMode }> = (
       <RigidBody type="fixed" name="ground">
         <mesh rotation={[-Math.PI / 2, 0, 0]} position={[data.centerX, -0.35, data.centerZ]} receiveShadow>
           <planeGeometry args={[3600, 3600]} />
-          <meshStandardMaterial color={groundColor} roughness={0.92} metalness={0.02} />
+          <meshStandardMaterial color={groundColor} roughness={0.94} metalness={0.02} />
         </mesh>
       </RigidBody>
 
-      {/* Monaco Port Hercule Mediterranean Water */}
+      {/* Monaco Port Hercule Water & Moored Superyachts */}
       {cfg.hasWater && (
-        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[data.centerX + 180, -0.18, data.centerZ + 120]}>
-          <planeGeometry args={[1400, 1400]} />
-          <meshStandardMaterial color={isNight ? '#0a1f36' : '#1a5f7a'} roughness={0.18} metalness={0.45} />
-        </mesh>
+        <group>
+          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[data.centerX + 180, -0.18, data.centerZ + 120]}>
+            <planeGeometry args={[1400, 1400]} />
+            <meshStandardMaterial color={isNight ? '#071728' : '#15526d'} roughness={0.14} metalness={0.55} />
+          </mesh>
+          {[0, 1, 2, 3, 4, 5, 6, 7].map((yi) => (
+            <group key={yi} position={[data.centerX + 75 + yi * 22, 0.4, data.centerZ + 55 + (yi % 3) * 18]} rotation={[0, 0.4 + yi * 0.15, 0]}>
+              <mesh castShadow>
+                <boxGeometry args={[4.2, 1.4, 15]} />
+                <meshStandardMaterial color="#f8fafc" roughness={0.25} metalness={0.15} />
+              </mesh>
+              <mesh position={[0, 1.4, -1.2]}>
+                <boxGeometry args={[3.2, 1.4, 7.5]} />
+                <meshStandardMaterial color="#e2e8f0" roughness={0.25} />
+              </mesh>
+              <mesh position={[0, 1.5, -1.2]}>
+                <boxGeometry args={[3.3, 0.65, 5.2]} />
+                <meshStandardMaterial color="#0f172a" roughness={0.1} metalness={0.85} />
+              </mesh>
+            </group>
+          ))}
+        </group>
       )}
 
-      {/* 1:1 Asphalt Track Ribbon with Rapier Trimesh Collider */}
+      {/* 1:1 PBR Asphalt Track Surface with Rapier Trimesh Collider */}
       <RigidBody type="fixed" colliders="trimesh" friction={1.15} restitution={0.02} name="track">
         <mesh geometry={roadGeo} receiveShadow>
           <meshStandardMaterial
-            map={asphaltTex}
-            roughness={isStorm ? 0.28 : 0.78}
-            metalness={isStorm ? 0.25 : 0.05}
+            map={asphalt.map}
+            bumpMap={asphalt.bump}
+            bumpScale={0.035}
+            roughness={isStorm ? 0.24 : 0.82}
+            metalness={isStorm ? 0.28 : 0.04}
             side={THREE.DoubleSide}
           />
         </mesh>
       </RigidBody>
 
-      {/* Red/White FIA Kerbs & Runoff Apron */}
-      <mesh geometry={kerbLGeo} receiveShadow>
-        <meshStandardMaterial map={kerbTex} roughness={0.72} side={THREE.DoubleSide} />
-      </mesh>
-      <mesh geometry={kerbRGeo} receiveShadow>
-        <meshStandardMaterial color={isNight ? '#22262e' : '#64748b'} roughness={0.88} side={THREE.DoubleSide} />
+      {/* Corner-Only Raised Red/White FIA Kerbs */}
+      <mesh geometry={kerbGeo} receiveShadow>
+        <meshStandardMaterial vertexColors roughness={0.72} side={THREE.DoubleSide} />
       </mesh>
 
-      {/* Left & Right Track Barriers with REAL Rapier Wall Colliders */}
+      {/* Dark Asphalt Runoff Apron */}
+      <mesh geometry={runoffGeo} receiveShadow>
+        <meshStandardMaterial color={isNight ? '#1b1e24' : '#3a3f4a'} roughness={0.9} side={THREE.DoubleSide} />
+      </mesh>
+
+      {/* Left & Right Sponsor-Board Track Barriers with REAL Rapier Wall Colliders */}
       <RigidBody type="fixed" colliders="trimesh" restitution={0.35} friction={0.6} name="wall">
         <mesh geometry={wallLGeo} castShadow receiveShadow>
-          <meshStandardMaterial color="#e2e8f0" roughness={0.55} side={THREE.DoubleSide} />
+          <meshStandardMaterial map={barrierTex} roughness={0.55} side={THREE.DoubleSide} />
         </mesh>
         <mesh geometry={wallRGeo} castShadow receiveShadow>
-          <meshStandardMaterial color="#e2e8f0" roughness={0.55} side={THREE.DoubleSide} />
+          <meshStandardMaterial map={barrierTex} roughness={0.55} side={THREE.DoubleSide} />
         </mesh>
       </RigidBody>
 
-      {/* Start/Finish Gantry + 5 Red Start Lights */}
+      {/* Instanced Metallic Catch-Fence Posts */}
+      <instancedMesh ref={fencePostRef} args={[undefined, undefined, 360]}>
+        <boxGeometry args={[1, 1, 1]} />
+        <meshStandardMaterial color="#64748b" metalness={0.75} roughness={0.35} />
+      </instancedMesh>
+
+      {/* Slim FIA Start/Finish Gantry + 5 Red Start Lights */}
       <group position={[startPose.x, startPose.y, startPose.z]} rotation={[0, startPose.rotY, 0]}>
         <mesh position={[-cfg.trackHalfW - 1.5, 3.6, 0]} castShadow>
-          <boxGeometry args={[0.45, 7.2, 0.45]} />
-          <meshStandardMaterial color="#1e293b" metalness={0.6} roughness={0.35} />
+          <boxGeometry args={[0.38, 7.2, 0.38]} />
+          <meshStandardMaterial color="#1e293b" metalness={0.7} roughness={0.3} />
         </mesh>
         <mesh position={[cfg.trackHalfW + 1.5, 3.6, 0]} castShadow>
-          <boxGeometry args={[0.45, 7.2, 0.45]} />
-          <meshStandardMaterial color="#1e293b" metalness={0.6} roughness={0.35} />
+          <boxGeometry args={[0.38, 7.2, 0.38]} />
+          <meshStandardMaterial color="#1e293b" metalness={0.7} roughness={0.3} />
         </mesh>
-        <mesh position={[0, 6.8, 0]} castShadow>
-          <boxGeometry args={[cfg.trackHalfW * 2 + 3.4, 1.0, 0.9]} />
-          <meshStandardMaterial color="#0f172a" metalness={0.5} roughness={0.4} />
+        <mesh position={[0, 6.7, 0]} castShadow>
+          <boxGeometry args={[cfg.trackHalfW * 2 + 3.4, 0.72, 0.75]} />
+          <meshStandardMaterial color="#0f172a" metalness={0.6} roughness={0.35} />
         </mesh>
         {[-2.4, -1.2, 0, 1.2, 2.4].map((lx, i) => (
-          <mesh key={i} position={[lx, 6.1, 0.5]}>
-            <sphereGeometry args={[0.22, 10, 10]} />
-            <meshStandardMaterial color="#e10600" emissive="#e10600" emissiveIntensity={phase === 'countdown' ? 3.0 : 0.15} />
+          <mesh key={i} position={[lx, 6.1, 0.42]}>
+            <sphereGeometry args={[0.2, 10, 10]} />
+            <meshStandardMaterial color="#e10600" emissive="#e10600" emissiveIntensity={phase === 'countdown' ? 3.2 : 0.15} />
           </mesh>
         ))}
       </group>
 
-      {/* 11 Real-Scale Team Pit Garages + Overhead Air-Hose Gantries */}
+      {/* 11 Real-Scale Team Pit Garages with Glass Upper Paddock Decks & Overhead Gantries */}
       {garages.map((g, i) => (
         <group key={i} position={[g.x, g.y, g.z]} rotation={[0, g.rotY, 0]}>
           <mesh position={[0, 3.2, 0]} castShadow receiveShadow>
             <boxGeometry args={[8.2, 6.4, 12.2]} />
-            <meshStandardMaterial color="#181c24" roughness={0.7} metalness={0.2} />
+            <meshStandardMaterial color="#181c24" roughness={0.68} metalness={0.25} />
           </mesh>
-          {/* Team livery fascia banner */}
-          <mesh position={[-cfg.pitSide * 4.18, 5.4, 0]}>
-            <boxGeometry args={[0.15, 1.05, 12.0]} />
-            <meshStandardMaterial color={g.team.color} emissive={g.team.color} emissiveIntensity={isNight ? 0.6 : 0.15} />
+          {/* Upper Paddock Club Glass Windows */}
+          <mesh position={[-cfg.pitSide * 4.14, 4.6, 0]}>
+            <boxGeometry args={[0.08, 1.7, 11.4]} />
+            <meshStandardMaterial color="#0f172a" roughness={0.12} metalness={0.85} />
           </mesh>
-          {/* Overhead pit-box gantry boom */}
+          {/* Team Livery Fascia Banner */}
+          <mesh position={[-cfg.pitSide * 4.18, 5.95, 0]}>
+            <boxGeometry args={[0.16, 0.75, 12.0]} />
+            <meshStandardMaterial color={g.team.color} emissive={g.team.color} emissiveIntensity={isNight ? 0.7 : 0.18} />
+          </mesh>
+          {/* Overhead Air-Hose Gantry Boom */}
           <mesh position={[-cfg.pitSide * 6.8, 4.4, 0]}>
-            <boxGeometry args={[5.5, 0.18, 0.3]} />
-            <meshStandardMaterial color="#334155" metalness={0.7} roughness={0.3} />
+            <boxGeometry args={[5.5, 0.16, 0.28]} />
+            <meshStandardMaterial color="#475569" metalness={0.75} roughness={0.3} />
           </mesh>
         </group>
       ))}
 
-      {/* FIA Digital Marshal Panels */}
+      {/* FIA Digital Marshal Panels & Open-Frame Steel TV Camera Towers */}
       {marshalPanels.map((mp, i) => (
         <group key={i} position={[mp.x, mp.y, mp.z]} rotation={[0, mp.rotY, 0]}>
-          <mesh>
-            <boxGeometry args={[0.2, 1.1, 1.4]} />
+          <mesh position={[0, 1.9, 0]}>
+            <boxGeometry args={[0.2, 1.05, 1.35]} />
             <meshStandardMaterial color="#0b0d12" roughness={0.5} />
           </mesh>
-          <mesh position={[0, 0, 0]}>
-            <boxGeometry args={[0.24, 0.88, 1.18]} />
+          <mesh position={[0, 1.9, 0]}>
+            <boxGeometry args={[0.24, 0.84, 1.14]} />
             <meshStandardMaterial color={panelColor} emissive={panelColor} emissiveIntensity={vscActive || phase === 'racing' ? 2.4 : 0.1} />
           </mesh>
+          {mp.tower && (
+            <group position={[0, 0, 4.2]}>
+              {[[-0.8, -0.8], [0.8, -0.8], [-0.8, 0.8], [0.8, 0.8]].map(([lx, lz], k) => (
+                <mesh key={k} position={[lx, 4.5, lz]}>
+                  <boxGeometry args={[0.12, 9.0, 0.12]} />
+                  <meshStandardMaterial color="#334155" metalness={0.75} roughness={0.35} />
+                </mesh>
+              ))}
+              <mesh position={[0, 9.0, 0]}>
+                <boxGeometry args={[2.1, 0.2, 2.1]} />
+                <meshStandardMaterial color="#1e293b" metalness={0.6} roughness={0.4} />
+              </mesh>
+              {/* Broadcast Telephoto Camera + Red On-Air Tally Light */}
+              <mesh position={[0, 10.1, 0]}>
+                <boxGeometry args={[0.35, 0.35, 0.85]} />
+                <meshStandardMaterial color="#0f172a" roughness={0.4} />
+              </mesh>
+              <mesh position={[0, 10.35, 0.3]}>
+                <sphereGeometry args={[0.07, 8, 8]} />
+                <meshStandardMaterial color="#ef4444" emissive="#ef4444" emissiveIntensity={3.5} />
+              </mesh>
+            </group>
+          )}
         </group>
       ))}
 
-      {/* Instanced OpenStreetMap City Buildings */}
+      {/* Instanced OpenStreetMap City Buildings with Multi-Storey Shuttered Facades */}
       {data.buildings.length > 0 && (
         <instancedMesh ref={bldMeshRef} args={[undefined, undefined, data.buildings.length]} castShadow receiveShadow>
           <boxGeometry args={[1, 1, 1]} />
-          <meshStandardMaterial map={facadeTex} roughness={0.72} metalness={0.12} />
+          <meshStandardMaterial map={facadeTex} roughness={0.72} metalness={0.14} />
         </instancedMesh>
       )}
 

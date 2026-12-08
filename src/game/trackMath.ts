@@ -87,7 +87,7 @@ export async function loadCircuitData(slug: CircuitSlug): Promise<CircuitData> {
       // Authentic figure-8 overpass bridge around u ~ 0.48
       const d = Math.abs(((u - 0.48 + 1.5) % 1) - 0.5);
       const bridge = Math.max(0, Math.cos(Math.min(1, d / 0.08) * Math.PI * 0.5));
-      return bridge * bridge * 8.5 + Math.sin(u * Math.PI * 4) * 2.2;
+      return bridge * bridge * 8.5 + (Math.sin(u * Math.PI * 4) + 1) * 1.1;
     }
     return 0;
   };
