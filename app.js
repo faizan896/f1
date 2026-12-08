@@ -5,6 +5,9 @@ import { RenderPass } from 'three/addons/jsm/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/addons/jsm/postprocessing/GTAOPass.js';
 import { UnrealBloomPass } from 'three/addons/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/jsm/postprocessing/OutputPass.js';
+import { RGBELoader } from 'three/addons/jsm/loaders/RGBELoader.js';
+import { GLTFLoader } from 'three/addons/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/jsm/libs/meshopt_decoder.module.js';
 
 /* ============================================================================
    APEX F1 // Milestone 1: Playable 3D Browser F1 Game on Lusail Circuit
@@ -97,6 +100,7 @@ let camSmoothLook = new THREE.Vector3(0, 0, 0);
 // WebAudio F1 V6 Hybrid Engine, Turbo/ERS, Wheel-Gun, Wind & Crowd Synthesizer
 let audioCtx = null;
 let engOsc1 = null, engOsc2 = null, engOsc3 = null, engFilter = null, engGain = null, ersGain = null;
+let engSampleSrc = null, engSampleGain = null, engSampleFilter = null, engSampleReady = false;
 let windFilter = null, windGain = null, crowdFilter = null, crowdGain = null, lastAudioGear = 1;
 
 function initAudio() {
@@ -140,6 +144,27 @@ function initAudio() {
   engOsc1.start();
   engOsc2.start();
   engOsc3.start();
+
+  // Real recorded Formula 1 engine sample loop (CC BY-SA 3.0 Wikimedia Commons, Brawn-Mercedes BGP 001)
+  engSampleFilter = audioCtx.createBiquadFilter();
+  engSampleFilter.type = 'lowpass';
+  engSampleFilter.frequency.value = 1800;
+  engSampleGain = audioCtx.createGain();
+  engSampleGain.gain.value = 0;
+  engSampleFilter.connect(engSampleGain);
+  engSampleGain.connect(audioCtx.destination);
+  fetch('./assets/audio/f1_engine_loop.mp3')
+    .then((r) => r.arrayBuffer())
+    .then((ab) => audioCtx.decodeAudioData(ab))
+    .then((decoded) => {
+      engSampleSrc = audioCtx.createBufferSource();
+      engSampleSrc.buffer = decoded;
+      engSampleSrc.loop = true;
+      engSampleSrc.connect(engSampleFilter);
+      engSampleSrc.start();
+      engSampleReady = true;
+    })
+    .catch(() => {});
 
   // Shared white noise buffer for tyre squeal, high-speed wind rush, and grandstand crowd roar
   const len = audioCtx.sampleRate * 2;
@@ -224,6 +249,7 @@ function updateEngineAudio(player) {
   const t = audioCtx.currentTime;
   if (!state.audioOn || state.phase === 'menu' || state.phase === 'finished') {
     engGain.gain.setTargetAtTime(0, t, 0.08);
+    if (engSampleGain) engSampleGain.gain.setTargetAtTime(0, t, 0.08);
     if (ersGain) ersGain.gain.setTargetAtTime(0, t, 0.08);
     if (windGain) windGain.gain.setTargetAtTime(0, t, 0.08);
     if (crowdGain) crowdGain.gain.setTargetAtTime(0, t, 0.08);
@@ -250,7 +276,14 @@ function updateEngineAudio(player) {
   const cut = player.phys && (player.phys.limiter || player.phys.shiftT > 0) ? 0.45 : 1;
   engFilter.frequency.setTargetAtTime((380 + rpmNorm * 1650 + thr * 420) * cut, t, 0.02);
   const targetVol = state.phase === 'countdown' ? 0.045 : (0.035 + rpmNorm * 0.06 + thr * 0.032) * cut;
-  engGain.gain.setTargetAtTime(targetVol, t, 0.04);
+  if (engSampleReady && engSampleSrc && engSampleGain) {
+    engSampleSrc.playbackRate.setTargetAtTime(0.55 + rpmNorm * 1.45 + (player.drs ? 0.08 : 0), t, 0.03);
+    engSampleFilter.frequency.setTargetAtTime((900 + rpmNorm * 3200 + thr * 900) * cut, t, 0.03);
+    engSampleGain.gain.setTargetAtTime(targetVol * 2.4, t, 0.04);
+    engGain.gain.setTargetAtTime(targetVol * 0.25, t, 0.04);
+  } else {
+    engGain.gain.setTargetAtTime(targetVol, t, 0.04);
+  }
   if (engOsc3 && ersGain) {
     engOsc3.frequency.setTargetAtTime(1350 + rpmNorm * 2300 + (player.drs ? 420 : 0), t, 0.04);
     ersGain.gain.setTargetAtTime((thr * 0.008 + (input.boost ? 0.012 : 0)) * (0.3 + rpmNorm * 0.7), t, 0.05);
@@ -825,8 +858,8 @@ function realMat(m) {
       roughness: 0.86, metalness: 0, envMapIntensity: 0.85, polygonOffset: m.polygonOffset,
       polygonOffsetFactor: m.polygonOffsetFactor, polygonOffsetUnits: m.polygonOffsetUnits
     });
-    if (m.userData.pbr) Object.assign(r, m.userData.pbr, { roughness: 1, metalness: 1, envMapIntensity: 1 });
-    r.color = m.color;
+    if (m.userData.pbr) Object.assign(r, { roughness: 1, metalness: m.userData.pbr.metalnessMap ? 1 : 0, envMapIntensity: 1 }, m.userData.pbr);
+    r.color = m.userData.pbr && m.userData.pbr.color ? m.userData.pbr.color : m.color;
     r.emissive = m.emissive;
     r.emissiveIntensity = m.emissiveIntensity;
     realMatCache.set(m, r);
@@ -860,7 +893,7 @@ function realConvert(root = scene) {
     r.emissiveIntensity = m.emissiveIntensity;
     r.opacity = m.opacity;
     r.visible = m.visible;
-    if (r.map !== m.map) { r.map = m.map; r.needsUpdate = true; }
+    if (!(m.userData.pbr && m.userData.pbr.map) && r.map !== m.map) { r.map = m.map; r.needsUpdate = true; }
   }
 }
 
@@ -910,19 +943,67 @@ function initRealLook() {
     composer.addPass(gtaoPass);
   }
   const bs = lite ? 0.5 : 1;
-  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth * bs, window.innerHeight * bs), 0.32, 0.55, 0.88);
+  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth * bs, window.innerHeight * bs), 0.22, 0.55, 0.92);
   composer.addPass(bloomPass);
   composer.addPass(new OutputPass());
+  preloadRealCarGlb();
+}
+
+const REAL_HDRI_CACHE = {};
+const rgbeLoader = new RGBELoader();
+const pbrTexLoader = new THREE.TextureLoader();
+
+function loadPbrTex(url, srgb = false, repX = 1, repY = 1) {
+  const t = pbrTexLoader.load(url);
+  t.wrapS = THREE.RepeatWrapping;
+  t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(repX, repY);
+  t.anisotropy = 8;
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+const PBR_TRACK = {
+  map: loadPbrTex('./assets/textures/asphalt_track_diffuse.jpg', true, 1.5, 1),
+  normalMap: loadPbrTex('./assets/textures/asphalt_track_nor_gl.jpg', false, 1.5, 1),
+  roughnessMap: loadPbrTex('./assets/textures/asphalt_track_rough.jpg', false, 1.5, 1),
+  normalScale: new THREE.Vector2(0.85, 0.85),
+};
+const PBR_PIT = {
+  map: loadPbrTex('./assets/textures/asphalt_pit_lane_diffuse.jpg', true, 1, 1),
+  normalMap: loadPbrTex('./assets/textures/asphalt_pit_lane_nor_gl.jpg', false, 1, 1),
+  roughnessMap: loadPbrTex('./assets/textures/asphalt_pit_lane_rough.jpg', false, 1, 1),
+  normalScale: new THREE.Vector2(0.75, 0.75),
+};
+const PBR_CONCRETE = {
+  map: loadPbrTex('./assets/textures/brushed_concrete_diffuse.jpg', true, 2, 1),
+  normalMap: loadPbrTex('./assets/textures/brushed_concrete_nor_gl.jpg', false, 2, 1),
+  normalScale: new THREE.Vector2(0.6, 0.6),
+};
+const PBR_GRASS = {
+  map: loadPbrTex('./assets/textures/aerial_grass_rock_diffuse.jpg', true, 48, 48),
+  roughnessMap: loadPbrTex('./assets/textures/aerial_grass_rock_rough.jpg', false, 48, 48),
+};
+
+function applyHdriEnv(theme, tex, rig) {
+  if (!REAL || !pmremGen || state.theme !== theme) return;
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  if (realEnvRT) realEnvRT.dispose();
+  realEnvRT = pmremGen.fromEquirectangular(tex);
+  scene.environment = realEnvRT.texture;
+  scene.environmentIntensity = rig.env;
+  scene.background = tex;
+  if (skyDomeMesh) skyDomeMesh.visible = false;
 }
 
 // Per-theme light rig for the real look (called at the end of applyTheme)
 function applyRealTheme(theme) {
   if (!REAL) return;
   const rig = {
-    day: { sun: 0xfff0d8, si: 3.4, sky: 0xa9c6ea, gnd: 0x7a6e5c, hi: 0.85, env: 0.75, fog: 0xb4c9e0, fd: 0.00042, exp: 0.92, bloom: 0.2 },
-    sunset: { sun: 0xffa45c, si: 3.6, sky: 0xd9a58e, gnd: 0x4a3328, hi: 0.6, env: 0.6, fog: 0xd99f7e, fd: 0.00058, exp: 0.98, bloom: 0.4 },
-    night: { sun: 0xcad8ff, si: 1.8, sky: 0x3a4870, gnd: 0x10131c, hi: 0.75, env: 0.45, fog: 0x0b1020, fd: 0.0011, exp: 1.25, bloom: 0.7 },
-    storm: { sun: 0xd5dde6, si: 1.0, sky: 0x8a96a4, gnd: 0x3a3f46, hi: 0.85, env: 0.7, fog: 0x7f8a96, fd: 0.0030, exp: 1.0, bloom: 0.12 }
+    day: { sun: 0xfff2dc, si: 2.1, sky: 0xa9c6ea, gnd: 0x7a6e5c, hi: 0.45, env: 0.85, fog: 0xb4c9e0, fd: 0.00034, exp: 0.90, bloom: 0.14 },
+    sunset: { sun: 0xffa054, si: 2.2, sky: 0xd9a58e, gnd: 0x4a3328, hi: 0.40, env: 0.78, fog: 0xc98b6b, fd: 0.00048, exp: 0.88, bloom: 0.22 },
+    night: { sun: 0xcad8ff, si: 1.35, sky: 0x3a4870, gnd: 0x10131c, hi: 0.45, env: 0.48, fog: 0x090e1c, fd: 0.00075, exp: 1.05, bloom: 0.48 },
+    storm: { sun: 0xd5dde6, si: 0.95, sky: 0x8a96a4, gnd: 0x3a3f46, hi: 0.55, env: 0.72, fog: 0x7f8a96, fd: 0.0022, exp: 0.92, bloom: 0.10 }
   }[theme];
   sunLight.color.setHex(rig.sun);
   sunLight.intensity = rig.si;
@@ -934,17 +1015,26 @@ function applyRealTheme(theme) {
   scene.background = new THREE.Color(rig.fog);
   renderer.toneMappingExposure = rig.exp;
   if (bloomPass) bloomPass.strength = rig.bloom;
+  skyDomeMesh.visible = true;
   skyDomeMesh.material.map = REAL_SKY[theme];
   skyDomeMesh.material.needsUpdate = true;
   if (cloudGroup) cloudGroup.visible = false;
-  // Image-based light from the sky itself, so shade colours match the sky
-  if (pmremGen) {
-    const envScene = new THREE.Scene();
-    envScene.add(new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), new THREE.MeshBasicMaterial({ map: REAL_SKY[theme], side: THREE.BackSide })));
-    if (realEnvRT) realEnvRT.dispose();
-    realEnvRT = pmremGen.fromScene(envScene, 0.04);
-    scene.environment = realEnvRT.texture;
-    scene.environmentIntensity = rig.env;
+  // Photographic Poly Haven CC0 HDRI sky + IBL environment (cached per theme)
+  if (REAL_HDRI_CACHE[theme]) {
+    applyHdriEnv(theme, REAL_HDRI_CACHE[theme], rig);
+  } else {
+    if (pmremGen) {
+      const envScene = new THREE.Scene();
+      envScene.add(new THREE.Mesh(new THREE.SphereGeometry(10, 32, 16), new THREE.MeshBasicMaterial({ map: REAL_SKY[theme], side: THREE.BackSide })));
+      if (realEnvRT) realEnvRT.dispose();
+      realEnvRT = pmremGen.fromScene(envScene, 0.04);
+      scene.environment = realEnvRT.texture;
+      scene.environmentIntensity = rig.env;
+    }
+    rgbeLoader.load(`./assets/hdris/${theme}.hdr`, (hdrTex) => {
+      REAL_HDRI_CACHE[theme] = hdrTex;
+      applyHdriEnv(theme, hdrTex, rig);
+    });
   }
   realConvert();
 }
@@ -1266,6 +1356,7 @@ function buildPitComplex() {
 
   // Pit-lane asphalt, then painted lines
   const laneMat = new THREE.MeshToonMaterial({ map: makeAsphaltTexture('toon'), color: 0xd4d4d8, gradientMap: toonGradientMap, side: THREE.DoubleSide });
+  laneMat.userData.pbr = { map: PBR_PIT.map, normalMap: PBR_PIT.normalMap, normalScale: PBR_PIT.normalScale, roughnessMap: PBR_PIT.roughnessMap, roughness: 0.88, metalness: 0.05 };
   const lane = new THREE.Mesh(buildRibbonCustom(state.trackPts,
     () => side * (P.hw + 1.4),
     (p, i) => { const s = sOfI(i); return side * (pitPathD(s) + 3.6 + (P.garD + 0.3 - P.laneD - 3.6) * garWin(s)); },
@@ -1791,7 +1882,11 @@ function pitStep(c, dt) {
       if (e && e.ringMat) e.ringMat.color.set(COMPOUND_COLOR[c.compound] || '#22c55e');
     }
     const e = carMeshes.get(c.id);
-    if (e) e.wheels.forEach((w) => { w.visible = !(pit.t > 0.62 && pit.t < 1.3); });
+    if (e) {
+      const showW = !(pit.t > 0.62 && pit.t < 1.3);
+      e.wheels.forEach((w) => { w.visible = showW; });
+      if (e.glbWheels) e.glbWheels.forEach((w) => { w.visible = showW; });
+    }
     if (pit.t >= pit.dur) {
       pit.stage = 'exit';
       c.jack = 0;
@@ -1855,19 +1950,46 @@ function buildCircuitWorld() {
 
   // Runoff apron
   const runoffGeo = buildRibbonGeometry(pts, -(TRACK_HALF_W + 5.8), TRACK_HALF_W + 5.8, -0.04);
-  runoffMatNight = new THREE.MeshStandardMaterial({ color: 0x0f131d, roughness: 0.92, side: THREE.DoubleSide });
+  runoffMatNight = new THREE.MeshStandardMaterial({ color: 0x222834, map: PBR_CONCRETE.map, normalMap: PBR_CONCRETE.normalMap, normalScale: PBR_CONCRETE.normalScale, roughness: 0.9, side: THREE.DoubleSide });
   const surf = CIRCUITS[state.circuit];
   runoffMatToon = new THREE.MeshToonMaterial({ color: surf.runoff || 0x475569, gradientMap: toonGradientMap, side: THREE.DoubleSide });
+  runoffMatToon.userData.pbr = { map: PBR_CONCRETE.map, normalMap: PBR_CONCRETE.normalMap, normalScale: PBR_CONCRETE.normalScale, roughness: 0.88, metalness: 0.04 };
   runoffMesh = new THREE.Mesh(runoffGeo, runoffMatToon);
   runoffMesh.receiveShadow = true;
   worldGroup.add(runoffMesh);
 
-  // Asphalt ribbon
+  // Asphalt ribbon with real photographic Poly Haven CC0 race-track PBR textures
   const asphaltGeo = buildRibbonGeometry(pts, -TRACK_HALF_W, TRACK_HALF_W, 0.04);
   const nightTex = makeAsphaltTexture('night');
-  asphaltMatNight = new THREE.MeshStandardMaterial({ map: nightTex, roughness: 0.52, metalness: 0.2, side: THREE.DoubleSide });
-  asphaltMatStorm = new THREE.MeshStandardMaterial({ map: nightTex, color: 0x94a3b8, roughness: 0.14, metalness: 0.48, side: THREE.DoubleSide });
+  asphaltMatNight = new THREE.MeshStandardMaterial({
+    map: REAL ? PBR_TRACK.map : nightTex,
+    normalMap: REAL ? PBR_TRACK.normalMap : null,
+    normalScale: PBR_TRACK.normalScale,
+    roughnessMap: REAL ? PBR_TRACK.roughnessMap : null,
+    color: REAL ? 0x6b7280 : 0xffffff,
+    roughness: 0.82,
+    metalness: 0.08,
+    side: THREE.DoubleSide
+  });
+  asphaltMatStorm = new THREE.MeshStandardMaterial({
+    map: REAL ? PBR_TRACK.map : nightTex,
+    normalMap: REAL ? PBR_TRACK.normalMap : null,
+    normalScale: PBR_TRACK.normalScale,
+    color: 0x64748b,
+    roughness: 0.16,
+    metalness: 0.42,
+    side: THREE.DoubleSide
+  });
   asphaltMatToon = new THREE.MeshToonMaterial({ map: makeAsphaltTexture('toon'), gradientMap: toonGradientMap, side: THREE.DoubleSide });
+  asphaltMatToon.userData.pbr = {
+    map: PBR_TRACK.map,
+    normalMap: PBR_TRACK.normalMap,
+    normalScale: PBR_TRACK.normalScale,
+    roughnessMap: PBR_TRACK.roughnessMap,
+    roughness: 0.88,
+    metalness: 0.05,
+    color: new THREE.Color(0x9ea5b0),
+  };
   asphaltMesh = new THREE.Mesh(asphaltGeo, asphaltMatToon);
   asphaltMesh.receiveShadow = true;
   worldGroup.add(asphaltMesh);
@@ -4550,6 +4672,121 @@ function makeCarNumberTexture(num, fg) {
   return t;
 }
 
+let REAL_CAR_GLB = null;
+let REAL_CAR_GLB_LOADING = false;
+const REAL_CAR_WAITERS = [];
+
+function normalizeF1Glb(rawScene) {
+  const root = new THREE.Group();
+  root.add(rawScene);
+  rawScene.updateMatrixWorld(true);
+
+  // Align front nose strictly along +Z using the exact geometric centers of FL_Tyre and RL_Tyre
+  const fl = rawScene.getObjectByName('FL_Tyre') || rawScene.getObjectByName('FL_Wheel');
+  const rl = rawScene.getObjectByName('RL_Tyre') || rawScene.getObjectByName('RL_Wheel');
+  if (fl && rl) {
+    const pf = new THREE.Box3().setFromObject(fl).getCenter(new THREE.Vector3());
+    const pr = new THREE.Box3().setFromObject(rl).getCenter(new THREE.Vector3());
+    const dv = pf.sub(pr);
+    const yaw = Math.atan2(dv.x, dv.z);
+    rawScene.rotation.y = -yaw;
+    rawScene.updateMatrixWorld(true);
+  }
+
+  // Scale uniformly to real 1:1 F1 length (5.55 m) and ground tyres cleanly at y = 0
+  const box = new THREE.Box3().setFromObject(rawScene);
+  const sz = box.getSize(new THREE.Vector3());
+  const maxHoriz = Math.max(sz.x, sz.z);
+  const scale = maxHoriz > 0.001 ? 5.55 / maxHoriz : 1;
+  rawScene.scale.multiplyScalar(scale);
+  rawScene.updateMatrixWorld(true);
+
+  const box2 = new THREE.Box3().setFromObject(rawScene);
+  const cen = box2.getCenter(new THREE.Vector3());
+  rawScene.position.x -= cen.x;
+  rawScene.position.z -= cen.z;
+  rawScene.position.y -= box2.min.y;
+  rawScene.updateMatrixWorld(true);
+  return root;
+}
+
+function attachRealGlbToCar(entry, car) {
+  if (!REAL || !REAL_CAR_GLB || entry.glbRoot) return;
+  const L = liveryFor(car);
+  const isMcLaren = /mclaren/i.test(car.team?.name || car.team || '');
+  const clone = REAL_CAR_GLB.clone(true);
+  const glbWheels = [];
+  const teamCol = new THREE.Color(L.body || L.wing);
+
+  clone.traverse((o) => {
+    if (!o.isMesh) return;
+    o.castShadow = true;
+    o.receiveShadow = true;
+    const matName = (o.material?.name || '').toLowerCase();
+    const nodeName = (o.name || '').toLowerCase();
+    if (/wheel|tyre|rim/.test(nodeName) && !/st_wheel/.test(nodeName)) glbWheels.push(o);
+    if (matName === 'livery') {
+      if (isMcLaren) {
+        const m = o.material.clone();
+        m.roughness = 0.24;
+        m.metalness = 0.22;
+        m.envMapIntensity = 1.4;
+        o.material = m;
+      } else {
+        o.material = new THREE.MeshPhysicalMaterial({
+          color: teamCol,
+          roughness: 0.22,
+          metalness: 0.32,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.12,
+          envMapIntensity: 1.45,
+        });
+      }
+    } else if (o.material && o.material.isMeshStandardMaterial) {
+      o.material = o.material.clone();
+      o.material.envMapIntensity = 1.2;
+    }
+  });
+
+  // Hide procedural bodywork + procedural wheels so only the real sculpted GLB renders
+  for (const child of entry.group.children) child.visible = false;
+  entry.group.add(clone);
+  entry.glbRoot = clone;
+  entry.glbWheels = glbWheels;
+  // Hide cockpit shell in cockpit camera if needed
+  const stw = clone.getObjectByName('St_wheel');
+  if (stw) entry.glbStWheel = stw;
+}
+
+function preloadRealCarGlb() {
+  if (!REAL || REAL_CAR_GLB || REAL_CAR_GLB_LOADING) return;
+  REAL_CAR_GLB_LOADING = true;
+  Promise.resolve(MeshoptDecoder.ready).then(() => {
+    const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
+    loader.load('./assets/models/f1_car.glb', (gltf) => {
+      REAL_CAR_GLB = normalizeF1Glb(gltf.scene);
+      window.__glbCarLoaded = true;
+      for (const [e, c] of REAL_CAR_WAITERS) {
+        if (carMeshes.get(c.id) === e) attachRealGlbToCar(e, c);
+      }
+      REAL_CAR_WAITERS.length = 0;
+    }, undefined, (err) => {
+      console.warn('GLB car load fallback to procedural:', err);
+    });
+  });
+}
+
+function ensureRealCarGlb(entry, car) {
+  if (!REAL) return;
+  if (REAL_CAR_GLB) {
+    attachRealGlbToCar(entry, car);
+    return;
+  }
+  REAL_CAR_WAITERS.push([entry, car]);
+  preloadRealCarGlb();
+}
+
 function createF1CarMesh(car) {
   const group = new THREE.Group();
   group.rotation.order = 'YXZ';
@@ -4828,11 +5065,13 @@ function createF1CarMesh(car) {
   }
 
   scene.add(group);
-  carMeshes.set(car.id, {
+  const entry = {
     group, bodyParts, carbonParts, bodyMatNight, bodyMatToon, carbonMatNight, carbonMatToon,
     drsFlap, drsMat, brakeMat, wheels, frontPivots, discMat, exhaustMat, brakeHeat: 0, cockpitHide, ringMat,
     liveryParts, liveryMatToon, liveryMatNight, frontWingGrp, helmetGrp
-  });
+  };
+  carMeshes.set(car.id, entry);
+  ensureRealCarGlb(entry, car);
 }
 
 /* ===================== 4B. CAR FX: TYRE SMOKE, FLOOR SPARKS ===================== */
@@ -6362,6 +6601,7 @@ function syncAllMeshes(dt) {
     // Real wheel speed is v / r (0.36 m); capped so the spokes don't strobe at race pace
     const spin = Math.min(c.speed / 0.36, 32) * dt;
     for (const w of entry.wheels) w.rotation.x += spin;
+    if (entry.glbStWheel && c.steerAngle !== undefined) entry.glbStWheel.rotation.z = -c.steerAngle * 2.2;
     if (c.isPlayer) {
       for (const fp of entry.frontPivots) fp.rotation.y = c.steerAngle;
     }
