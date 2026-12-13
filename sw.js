@@ -1,5 +1,5 @@
-const CACHE = 'apex-f1-v1';
-const CORE = ['./', './index.html', './styles.css', './app.js', './manifest.json', './icon.svg'];
+const CACHE = 'apex-f1-v2';
+const CORE = ['./', './index.html', './styles.css', './app.js', './optics.js', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(CORE)).then(() => self.skipWaiting()));
